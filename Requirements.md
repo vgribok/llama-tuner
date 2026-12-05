@@ -42,14 +42,17 @@ Present a clean interactive TUI menu (using `dialoguer` or `inquire`) exposing:
    * *Balanced* (reserve 24 GB RAM; 2–4 GB display VRAM — default)
    * *Light / Background* (reserve 32+ GB RAM; 50% VRAM cap on primary display GPU)
 3. **Quality vs. Speed Priority:**
+   * *Auto* (default): chosen from this machine's measured memory speed and the model's own figures; see AGENTS.md.
    * *Max Quality* (prefer `Q6_K` / `UD-Q6_K_XL` / `Q8_0`)
    * *Balanced* (prefer `UD-Q4_K_XL` / `Q4_K_M` / `UD-IQ4_XS`)
    * *Max Speed / Low Footprint* (prefer `UD-IQ3_XXS` / `IQ3_M`)
 4. **Target Context Window:**
+   * *Auto* (default): the longest context, from the workload's floor up to 256K, that fits without changing the rest of the plan; see AGENTS.md.
    * `32K` (32768) | `64K` (65536) | `128K` (131072) | `256K` (262144) | `512K` (524288)
 5. **Workload Mode:**
-   * *Coding & Agents* (enables `--jinja`, preserves reasoning, sets `temp=0.6`, `top_p=0.95`, `top_k=20`, `repeat_penalty=1.0`, enables `--spec-type draft-mtp --spec-draft-n-max 2` when model supports MTP)
-   * *Fast Chat* (disables thinking budget by default, `temp=0.7`)
+   * *Coding & Agents* (enables `--jinja`, preserves reasoning, enables `--spec-type draft-mtp --spec-draft-n-max 2` when model supports MTP)
+   * *Fast Chat* (aims for reading speed; thinking is left to the model's template and to each request, as in every workload, rather than turned off for the server)
+   * Sampling (temperature, top-k, top-p, ...) is never set by the tuner: llama.cpp applies the publisher's recommended values from the GGUF (`general.sampling.*`), which differ by model. The plan states whether the file carries them.
    * *Multimodal / Vision* (downloads/attaches `mmproj`, sets `--image-min-tokens 1024`, places `mmproj` on CPU via `--no-mmproj-offload` if VRAM is constrained)
 
 ## 5. Multi-Step Calibration & Solver Workflow

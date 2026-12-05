@@ -24,11 +24,13 @@ pub const DEFAULT_PORT: u16 = 9931;
 /// What the server is tuned for (Requirements §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Workload {
-    /// Tool-calling templates, the model's recommended coding samplers, and
-    /// MTP speculative decoding when the model has it.
+    /// Tool-calling templates and MTP speculative decoding when the model
+    /// has it.
     #[default]
     CodingAgents,
-    /// No thinking phase, a little more varied sampling.
+    /// Conversation: the solver aims for reading speed rather than agent
+    /// speed. Thinking is left to the model and to each request, as in
+    /// every workload (see [`server_args`]).
     FastChat,
     /// Loads the vision projector.
     Vision,
@@ -94,6 +96,13 @@ pub fn placement_args(plan: &LaunchPlan, model: &Path) -> Vec<String> {
     if plan.mmap_lazy_load {
         args.extend([s("--load-mode"), s("mmap"), s("--lazy-mode"), s("on")]);
     }
+    if let Some(ubatch) = plan.ubatch {
+        // `-b` (2048 by default) caps `-ub`, so raise it with larger values.
+        args.extend([s("-ub"), ubatch.to_string()]);
+        if ubatch > 2048 {
+            args.extend([s("-b"), ubatch.to_string()]);
+        }
+    }
     args
 }
 
@@ -103,9 +112,16 @@ pub fn server_args(spec: &LaunchSpec) -> Vec<String> {
     // Placement is pinned above, so the automatic fitter would only log
     // that it has nothing to do.
     args.extend([s("--fit"), s("off")]);
+    // One cache pool shared by every slot, so a single conversation can use
+    // the whole `-c` context. With `-np` set explicitly llama.cpp otherwise
+    // gives each slot `-c / -np` tokens (src/llama-context.cpp: `n_ctx_seq =
+    // n_ctx / n_seq_max` unless `kv_unified`; tools/server/server.cpp turns
+    // it on only when `-np` is left on auto). Total cache memory is the same
+    // either way; the solver's sliding-window size is the unified one.
     args.extend([
         s("-np"),
         SERVER_SLOTS.to_string(),
+        s("--kv-unified"),
         s("-a"),
         spec.alias.clone(),
         s("--host"),
@@ -115,32 +131,35 @@ pub fn server_args(spec: &LaunchSpec) -> Vec<String> {
         s("--cors-origins"),
         s("localhost"),
     ]);
+    // No sampling flags (temperature, top-k, ...): good values differ by
+    // model, and llama.cpp already applies the ones the publisher put in
+    // the file (`general.sampling.*`). A flag here would override them.
+    //
+    // No thinking flags either (`--reasoning`, `--reasoning-budget`). The
+    // need for thinking changes from one question to the next, so the
+    // caller decides per request: `"reasoning_effort": "none"` or
+    // `"chat_template_kwargs": {"enable_thinking": false}` turns it off,
+    // `"reasoning_budget_tokens": N` caps it. A server-wide budget would
+    // take that away: a request that does not name a budget inherits the
+    // server's (tools/server/server-common.cpp), and most clients never
+    // name one, so `--reasoning-budget 0` would end every thinking phase
+    // at once. Left alone, llama.cpp follows the model's chat template.
     match spec.workload {
         Workload::CodingAgents => {
-            args.extend(
-                [
-                    "--jinja",
-                    "--temp",
-                    "0.6",
-                    "--top-p",
-                    "0.95",
-                    "--top-k",
-                    "20",
-                    "--repeat-penalty",
-                    "1.0",
-                ]
-                .map(s),
-            );
+            args.push(s("--jinja"));
             if spec.plan.mtp {
                 if let Some(sidecar) = &spec.mtp_sidecar {
                     args.extend([s("-md"), sidecar.to_string_lossy().into_owned()]);
                 }
-                args.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"].map(s));
+                args.extend([
+                    s("--spec-type"),
+                    s("draft-mtp"),
+                    s("--spec-draft-n-max"),
+                    spec.plan.spec_draft_max.to_string(),
+                ]);
             }
         }
-        Workload::FastChat => {
-            args.extend(["--jinja", "--reasoning-budget", "0", "--temp", "0.7"].map(s))
-        }
+        Workload::FastChat => args.push(s("--jinja")),
         Workload::Vision => {
             args.push(s("--jinja"));
             if let Some(mmproj) = &spec.mmproj {
@@ -323,6 +342,10 @@ API key: any text, unless you set LLAMA_API_KEY for the server (then use that va
                            apiBase: {base}/v1
   Claude Code        ANTHROPIC_BASE_URL={base} ANTHROPIC_MODEL={alias} claude
                      (llama-server serves the Anthropic Messages API at /v1/messages)
+
+Thinking follows the model's chat template. A request can turn it off with
+\"reasoning_effort\": \"none\" (or \"chat_template_kwargs\": {{\"enable_thinking\": false}})
+and cap it with \"reasoning_budget_tokens\": N.
 "
     )
 }
@@ -353,6 +376,8 @@ pub(crate) mod tests_support {
             kv_cache_type: KvCacheType::Q8_0,
             mmap_lazy_load: true,
             mtp: true,
+            spec_draft_max: 2,
+            ubatch: None,
             memory: MemoryEstimate::default(),
             notes: vec!["The 5060 Ti keeps 8 GiB free for the display.".into()],
         }
@@ -425,10 +450,7 @@ mod tests {
         );
 
         spec.workload = Workload::FastChat;
-        assert_eq!(
-            value_of(&server_args(&spec), "--reasoning-budget"),
-            Some("0")
-        );
+        assert!(server_args(&spec).iter().any(|a| a == "--jinja"));
 
         spec.workload = Workload::Vision;
         spec.mmproj = Some(PathBuf::from("/m/mmproj-F16.gguf"));
@@ -437,6 +459,68 @@ mod tests {
         assert_eq!(value_of(&args, "--mmproj"), Some("/m/mmproj-F16.gguf"));
         assert_eq!(value_of(&args, "--image-min-tokens"), Some("1024"));
         assert!(args.iter().any(|a| a == "--no-mmproj-offload"));
+    }
+
+    #[test]
+    fn each_conversation_can_use_the_whole_context() {
+        // The context the user picks is per conversation. With several
+        // slots, llama.cpp splits `-c` between them unless the cache is
+        // unified.
+        let plan = plan();
+        let args = server_args(&spec(&plan));
+        let slots: u32 = value_of(&args, "-np").unwrap().parse().unwrap();
+        if slots > 1 {
+            assert!(args.iter().any(|a| a == "--kv-unified"), "{args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--kv-unified-per-slot"));
+    }
+
+    #[test]
+    fn thinking_is_left_to_each_request() {
+        // Whether a question needs thinking changes from one request to the
+        // next, even in a chat, so no workload fixes it for the server.
+        let plan = plan();
+        for workload in [Workload::CodingAgents, Workload::FastChat, Workload::Vision] {
+            let spec = LaunchSpec {
+                workload,
+                ..spec(&plan)
+            };
+            let args = server_args(&spec);
+            for flag in [
+                "-rea",
+                "--reasoning",
+                "--reasoning-budget",
+                "--reasoning-effort",
+                "--chat-template-kwargs",
+            ] {
+                assert!(!args.iter().any(|a| a == flag), "{workload:?} sets {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn never_overrides_the_models_own_sampling() {
+        // Recommended sampling differs by model (Qwen4's file says temp 1.0,
+        // Llama 3.1's model card 0.6), and llama.cpp applies whatever the
+        // file carries. Any sampling flag would replace that with a guess.
+        let plan = plan();
+        for workload in [Workload::CodingAgents, Workload::FastChat, Workload::Vision] {
+            let spec = LaunchSpec {
+                workload,
+                ..spec(&plan)
+            };
+            let args = server_args(&spec);
+            for flag in [
+                "--temp",
+                "--top-k",
+                "--top-p",
+                "--min-p",
+                "--repeat-penalty",
+                "--samplers",
+            ] {
+                assert!(!args.iter().any(|a| a == flag), "{workload:?} sets {flag}");
+            }
+        }
     }
 
     #[test]

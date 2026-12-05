@@ -227,6 +227,21 @@ pub struct RepoGgufs {
     pub mmproj: Vec<RepoFile>,
     /// Stand-alone multi-token-prediction draft heads, loaded with `-md`.
     pub mtp: Vec<RepoFile>,
+    /// GGUF files that are not quants of the repository's model: draft
+    /// models, importance matrices and the like. Listed, never planned.
+    pub other: Vec<RepoFile>,
+}
+
+/// A file name without its quant label and shard suffix, lowercased:
+/// `Inkling-2-Mini-UD-Q4_K_M` → `inkling-2-mini`. Quants of one model share
+/// it; a draft model (`dspark-Inkling-2-Mini-Q8_0`) or an importance matrix
+/// (`imatrix_unsloth`, no label at all) does not.
+fn model_part(stem: &str, label: &str) -> String {
+    let lower = stem.to_ascii_lowercase();
+    match lower.rfind(&label.to_ascii_lowercase()) {
+        Some(at) => lower[..at].trim_end_matches(['-', '.', '_']).to_owned(),
+        None => lower,
+    }
 }
 
 fn file_name(path: &str) -> &str {
@@ -267,6 +282,8 @@ pub fn classify(repo: &Repo) -> RepoGgufs {
             .or_default()
             .push((index, count, file.clone()));
     }
+    // (model part of the name, quant)
+    let mut found: Vec<(String, Quant)> = Vec::new();
     for ((_, stem), mut shards) in groups {
         shards.sort_by_key(|(index, _, _)| *index);
         let count = shards[0].1;
@@ -280,12 +297,59 @@ pub fn classify(repo: &Repo) -> RepoGgufs {
             continue;
         }
         let first = &shards[0].2.path;
-        let label = quant_label_from_path(Path::new(file_name(first))).unwrap_or(stem);
-        out.quants.push(Quant {
-            label,
-            shards: shards.into_iter().map(|(_, _, f)| f).collect(),
-        });
+        let label = quant_label_from_path(Path::new(file_name(first))).unwrap_or(stem.clone());
+        let part = model_part(&stem, &label);
+        found.push((
+            part,
+            Quant {
+                label,
+                shards: shards.into_iter().map(|(_, _, f)| f).collect(),
+            },
+        ));
     }
+    // The model's own quants are the files that share the most common name
+    // apart from the label; ties go to the larger files, since a draft
+    // model is much smaller than the model it drafts for.
+    let mut parts: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for (part, quant) in &found {
+        let entry = parts.entry(part.as_str()).or_default();
+        entry.0 += 1;
+        entry.1 += quant.bytes();
+    }
+    let main_part = parts
+        .iter()
+        // The closure gets `&(&str, &(usize, u64))`; copying the tuple out
+        // gives a key `max_by_key` can compare.
+        .max_by_key(|entry| *entry.1)
+        .map(|(part, _)| (*part).to_owned());
+    for (part, quant) in found {
+        if Some(&part) == main_part.as_ref() {
+            out.quants.push(quant);
+        } else {
+            out.other.extend(quant.shards);
+        }
+    }
+    // Some repos hold the same quant twice (e.g. a re-upload into a folder
+    // named after it), which would make `--quant` ambiguous. Keep one per
+    // label: the copy in a folder named after the quant, as Unsloth lays
+    // repos out, then the one in fewer shards.
+    let in_own_folder = |q: &Quant| {
+        let path = &q.shards[0].path;
+        let dir = &path[..path.len() - file_name(path).len()];
+        dir.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&q.label))
+    };
+    out.quants.sort_by_cached_key(|q| {
+        (
+            q.label.to_ascii_uppercase(),
+            !in_own_folder(q),
+            q.shards.len(),
+        )
+    });
+    out.quants
+        .dedup_by(|later, kept| later.label.eq_ignore_ascii_case(&kept.label));
     out.quants.sort_by_key(Quant::bytes);
     out
 }
@@ -589,6 +653,75 @@ mod tests {
             pick_mtp(&ggufs.mtp).unwrap().path,
             "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
         );
+    }
+
+    #[test]
+    fn only_the_models_own_quants_are_planned() {
+        // unsloth/Inkling-2-Mini-GGUF (commit 8078d149286e) ships draft
+        // models beside the quants, and other repos an importance matrix.
+        // Named like quants, they are not quants of this model.
+        let repo = Repo {
+            id: "unsloth/Inkling-2-Mini-GGUF".into(),
+            revision: "main".into(),
+            commit: "8078d149286e".into(),
+            gated: false,
+            files: vec![
+                file("Inkling-2-Mini-UD-IQ1_S.gguf", 7_764),
+                file("Inkling-2-Mini-UD-Q4_K_M.gguf", 16_610),
+                file("Inkling-2-Mini-UD-Q8_K_XL.gguf", 22_867),
+                file("dspark-Inkling-2-Mini-Q8_0.gguf", 504),
+                file("dspark-Inkling-2-Mini-Q8_0_Old.gguf", 402),
+                file("dspark/dspark-Inkling-2-Mini-BF16.gguf", 648),
+                file("imatrix_unsloth.gguf", 45),
+                file("mmproj-F16.gguf", 639),
+            ],
+        };
+        let ggufs = classify(&repo);
+        let labels: Vec<_> = ggufs.quants.iter().map(|q| q.label.as_str()).collect();
+        assert_eq!(labels, ["UD-IQ1_S", "UD-Q4_K_M", "UD-Q8_K_XL"]);
+        assert_eq!(ggufs.other.len(), 4, "{:?}", ggufs.other);
+        assert_eq!(ggufs.mmproj.len(), 1);
+
+        // One quant beside one draft: the larger file is the model.
+        let pair = Repo {
+            files: vec![
+                file("Model-7B-Q4_K_M.gguf", 4_000),
+                file("draft-Model-7B-Q8_0.gguf", 300),
+            ],
+            ..repo
+        };
+        let ggufs = classify(&pair);
+        assert_eq!(ggufs.quants.len(), 1);
+        assert_eq!(ggufs.quants[0].label, "Q4_K_M");
+    }
+
+    #[test]
+    fn a_quant_uploaded_twice_is_listed_once() {
+        // unsloth/Llama-3.3-70B-Instruct-GGUF holds Q6_K in two folders,
+        // split at different points (commit 8f14c5c5d06f).
+        let repo = Repo {
+            id: "unsloth/Llama-3.3-70B-Instruct-GGUF".into(),
+            revision: "main".into(),
+            commit: "8f14c5c5d06f".into(),
+            gated: false,
+            files: vec![
+                file(
+                    "Llama-3.3-70B-Instruct-Q6_K/Llama-3.3-70B-Instruct-Q6_K-00001-of-00002.gguf",
+                    299,
+                ),
+                file(
+                    "Llama-3.3-70B-Instruct-Q6_K/Llama-3.3-70B-Instruct-Q6_K-00002-of-00002.gguf",
+                    280,
+                ),
+                file("Q6_K/Llama-3.3-70B-Instruct-Q6_K-00001-of-00002.gguf", 500),
+                file("Q6_K/Llama-3.3-70B-Instruct-Q6_K-00002-of-00002.gguf", 79),
+                file("Llama-3.3-70B-Instruct-Q4_K_M.gguf", 400),
+            ],
+        };
+        let ggufs = classify(&repo);
+        let labels: Vec<_> = ggufs.quants.iter().map(|q| q.label.as_str()).collect();
+        assert_eq!(labels, ["Q4_K_M", "Q6_K"]);
+        assert!(ggufs.quants[1].shards[0].path.starts_with("Q6_K/"));
     }
 
     #[test]

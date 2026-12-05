@@ -1,0 +1,234 @@
+{
+ "machine": "Apple M2 Max, 38-core GPU, 96 GB (MacBook Pro 14-inch, Mac14,5), on AC power, Low Power Mode off: the machine Profile A describes",
+ "spec_gbps": 400,
+ "llama_cpp": "b12977",
+ "command": "llama-bench -m FILE -r N -ngl 99 -t 6 -fa on -ctk f16 -ctv f16 -p 0 -n 128 -o json",
+ "method": "Each test runs N repetitions of 128 tokens, enough for about 20 s (from a one-repetition timing run) but at least 8, or at least 4 for the Qwen3.8-27B files, which take 14-18 s per repetition. It reports the settled speed: the median of the samples_ts entries in the second half of the run's time, as bench.rs does. Files: 45 s idle, the probe, the file, the probe again; bandwidth is the mean of the two probe speeds times probe.bytes. Pairs: 45 s idle, then lighter, heavier, lighter, heavier. Nothing else ran on the GPU. Headers of every file are in this folder (llama-tuner inspect FILE --json).",
+ "probe": {
+  "repo": "ibm-granite/granite-3.3-2b-instruct-GGUF",
+  "file": "granite-3.3-2b-instruct-Q4_K_M.gguf",
+  "sha256": "ac71e9e32c0bea919b409c5918f69ca74339854b0319c5065e4e9fb6d95c4852",
+  "bytes": 1543556592
+ },
+ "files": [
+  {
+   "name": "Llama-3.1-8B-Instruct-Q4_K_M",
+   "repo": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+   "sha256": [
+    "b3bdbf23b47d7e6bb791c99b206deb169cd5a96362a9e3399028df2faacdc506"
+   ],
+   "probe_tps": [
+    103.2,
+    98.6
+   ],
+   "tps": 35.0
+  },
+  {
+   "name": "Llama-3.1-8B-Instruct-Q6_K",
+   "repo": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+   "sha256": [
+    "61feef661e081cbe00f1c8cc0d5565d0884c651491a908bdc1124f580eb9ae41"
+   ],
+   "probe_tps": [
+    95.2,
+    98.3
+   ],
+   "tps": 27.7
+  },
+  {
+   "name": "Qwen3-8B-Q4_K_M",
+   "repo": "Qwen/Qwen3-8B-GGUF",
+   "sha256": [
+    "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+   ],
+   "probe_tps": [
+    101.2,
+    99.5
+   ],
+   "tps": 34.7
+  },
+  {
+   "name": "Qwen3-8B-Q8_0",
+   "repo": "Qwen/Qwen3-8B-GGUF",
+   "sha256": [
+    "408b955510e196121c1c375201744783b5c9a43c7956d73fc78df54c66e883d6"
+   ],
+   "probe_tps": [
+    88.3,
+    97.9
+   ],
+   "tps": 26.9
+  },
+  {
+   "name": "granite-4.0-h-tiny-Q4_K_M",
+   "repo": "ibm-granite/granite-4.0-h-tiny-GGUF",
+   "sha256": [
+    "5a38b08c441ae1adbafb1d2b8a7167e0d48734d83af68b268cefea1eec553dcd"
+   ],
+   "probe_tps": [
+    99.0,
+    94.4
+   ],
+   "tps": 89.8
+  },
+  {
+   "name": "granite-4.0-h-tiny-Q8_0",
+   "repo": "ibm-granite/granite-4.0-h-tiny-GGUF",
+   "sha256": [
+    "6d89e0698c7e88ebe26efcf59aa22786bf36b729705edbd76c6b118c8df9b297"
+   ],
+   "probe_tps": [
+    97.9,
+    92.5
+   ],
+   "tps": 72.3
+  },
+  {
+   "name": "gpt-oss-20b-MXFP4",
+   "repo": "ggml-org/gpt-oss-20b-GGUF",
+   "sha256": [
+    "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+   ],
+   "probe_tps": [
+    98.8,
+    95.4
+   ],
+   "tps": 58.0
+  },
+  {
+   "name": "Qwen4-35B-A3B-UD-Q6_K_XL",
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "sha256": [
+    "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+   ],
+   "probe_tps": [
+    98.4,
+    98.7
+   ],
+   "tps": 43.7
+  },
+  {
+   "name": "Qwen3-8B-Q6_K",
+   "repo": "Qwen/Qwen3-8B-GGUF",
+   "sha256": [
+    "cb042ccd76795a8830d6be6bd4165245847cc68e41797b13bd61aed4c2cfbce6"
+   ],
+   "probe_tps": [
+    80.4,
+    95.2
+   ],
+   "tps": 23.2
+  },
+  {
+   "name": "granite-4.0-h-tiny-Q6_K",
+   "repo": "ibm-granite/granite-4.0-h-tiny-GGUF",
+   "sha256": [
+    "08ba6d279731929c644683969324801dddd15cf1b2bd345e91311a4e5e988798"
+   ],
+   "probe_tps": [
+    88.8,
+    95.2
+   ],
+   "tps": 84.1
+  },
+  {
+   "name": "Qwen3.8-27B-UD-Q4_K_M",
+   "repo": "unsloth/Qwen3.8-27B-GGUF",
+   "sha256": [
+    "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+   ],
+   "probe_tps": [
+    85.3,
+    68.8
+   ],
+   "tps": 8.0
+  },
+  {
+   "name": "Qwen3.8-27B-UD-Q6_K",
+   "repo": "unsloth/Qwen3.8-27B-GGUF",
+   "sha256": [
+    "6cac55f876015d6d4b94b1656d23f79f424ac9b583652aedf0633dba116576a8"
+   ],
+   "probe_tps": [
+    82.0,
+    84.3
+   ],
+   "tps": 7.1
+  }
+ ],
+ "pairs": [
+  {
+   "lighter": "Llama-3.1-8B-Instruct-Q4_K_M",
+   "heavier": "Llama-3.1-8B-Instruct-Q6_K",
+   "lighter_tps": [
+    35.3,
+    33.0
+   ],
+   "heavier_tps": [
+    27.7,
+    25.3
+   ]
+  },
+  {
+   "lighter": "Qwen3-8B-Q4_K_M",
+   "heavier": "Qwen3-8B-Q8_0",
+   "lighter_tps": [
+    31.5,
+    31.7
+   ],
+   "heavier_tps": [
+    24.5,
+    26.2
+   ]
+  },
+  {
+   "lighter": "granite-4.0-h-tiny-Q4_K_M",
+   "heavier": "granite-4.0-h-tiny-Q8_0",
+   "lighter_tps": [
+    87.1,
+    87.3
+   ],
+   "heavier_tps": [
+    69.9,
+    68.3
+   ]
+  },
+  {
+   "lighter": "Qwen3-8B-Q4_K_M",
+   "heavier": "Qwen3-8B-Q6_K",
+   "lighter_tps": [
+    34.8,
+    33.3
+   ],
+   "heavier_tps": [
+    25.8,
+    27.0
+   ]
+  },
+  {
+   "lighter": "granite-4.0-h-tiny-Q4_K_M",
+   "heavier": "granite-4.0-h-tiny-Q6_K",
+   "lighter_tps": [
+    92.7,
+    87.7
+   ],
+   "heavier_tps": [
+    85.5,
+    84.4
+   ]
+  },
+  {
+   "lighter": "Qwen3.8-27B-UD-Q4_K_M",
+   "heavier": "Qwen3.8-27B-UD-Q6_K",
+   "lighter_tps": [
+    9.1,
+    8.6
+   ],
+   "heavier_tps": [
+    7.1,
+    7.9
+   ]
+  }
+ ]
+}

@@ -16,20 +16,47 @@ use llama_tuner::gguf::reader::{GgufModel, read_model};
 use llama_tuner::gguf::{ModelMetadata, WeightBreakdown};
 use llama_tuner::hardware::{self, GIB, HardwareProfile, fmt_gib};
 use llama_tuner::solver::{
-    self, BaseFlags, Headroom, LaunchPlan, ModelCandidate, Preferences, QualityPriority,
-    QuantVariant,
+    self, BaseFlags, ContextGoal, Headroom, LaunchPlan, ModelCandidate, Preferences,
+    QualityPriority, QuantVariant,
 };
 use llama_tuner::{bench, download, github, hf, paths, validate};
 use reqwest::blocking::Client;
 
+/// `llama-tuner` on its own runs `tune`, the command nearly every user
+/// wants; the other commands are for inspecting a step. Arguments given
+/// without a command go to `tune` (`args_conflicts_with_subcommands` keeps
+/// them from being mixed with another command's).
 #[derive(Parser)]
 #[command(
     version,
-    about = "Auto-configure and launch llama.cpp for this machine"
+    about = "Auto-configure and launch llama.cpp for this machine. With no command, runs `tune`.",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[command(flatten)]
+    tune: TuneArgs,
+}
+
+#[derive(Args)]
+struct TuneArgs {
+    /// A Hugging Face repository (ORG/NAME) or a local .gguf file.
+    /// Asked interactively if omitted.
+    model: Option<String>,
+    #[command(flatten)]
+    knobs: Knobs,
+    #[command(flatten)]
+    build: BuildArgs,
+    /// Accept defaults for anything not given and do not ask before downloading.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Folder for the launcher script (default: the current folder).
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+    /// Skip the 128-token live check (llama.cpp's memory check still runs).
+    #[arg(long)]
+    skip_live_check: bool,
 }
 
 #[derive(Subcommand)]
@@ -55,6 +82,10 @@ enum Command {
         /// Dump every metadata key and a tensor-type summary.
         #[arg(long)]
         raw: bool,
+        /// Print what the solver reads, as JSON: every quant of `--hf` (or
+        /// just `--quant`), or the local file. Test fixtures are made this way.
+        #[arg(long, conflicts_with = "raw")]
+        json: bool,
     },
     /// Install the official llama.cpp build for this machine and list its devices.
     Bootstrap(BuildArgs),
@@ -73,25 +104,8 @@ enum Command {
         #[command(flatten)]
         knobs: Knobs,
     },
-    /// Choose a model, then plan, download, check and write the launcher.
-    Tune {
-        /// A Hugging Face repository (ORG/NAME) or a local .gguf file.
-        /// Asked interactively if omitted.
-        model: Option<String>,
-        #[command(flatten)]
-        knobs: Knobs,
-        #[command(flatten)]
-        build: BuildArgs,
-        /// Accept defaults for anything not given and do not ask before downloading.
-        #[arg(long, short = 'y')]
-        yes: bool,
-        /// Folder for the launcher script (default: the current folder).
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-        /// Skip the 128-token live check (llama.cpp's memory check still runs).
-        #[arg(long)]
-        skip_live_check: bool,
-    },
+    /// Choose a model, then plan, download, check and write the launcher (the default).
+    Tune(TuneArgs),
 }
 
 #[derive(Args, Clone, Default)]
@@ -120,6 +134,8 @@ struct Knobs {
     #[arg(long, value_enum)]
     headroom: Option<HeadroomArg>,
     /// Context window in tokens: 32K, 64K, 128K, 256K or 512K (or a number).
+    /// Without it, the tuner takes as much as fits, up to 256K, without a
+    /// lighter quant or more of the model in system RAM.
     #[arg(long, value_parser = parse_context)]
     context: Option<u32>,
     /// What the server is for.
@@ -173,7 +189,10 @@ fn parse_context(text: &str) -> Result<u32, String> {
 // Returning `Result` from `main` means any error propagated with `?` is
 // printed (with its `anyhow` context chain) and the process exits non-zero.
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    // `unwrap_or` takes the fallback by value; `cli.tune` is moved out here,
+    // which is fine because nothing uses `cli` afterwards.
+    match cli.command.unwrap_or(Command::Tune(cli.tune)) {
         Command::Detect { json } => {
             let profile = hardware::detect()?;
             if json {
@@ -187,7 +206,27 @@ fn main() -> Result<()> {
             hf,
             quant,
             raw,
+            json,
         } => match (path, hf) {
+            // The guard only reads `json`; the tuple is matched again inside.
+            (path, hf) if json => {
+                let source = match (path, hf) {
+                    (Some(path), _) => Source::Local(path),
+                    (None, Some(repo)) => Source::Hub(repo),
+                    (None, None) => unreachable!("clap requires one of them"),
+                };
+                let client = download::client()?;
+                let target = load_target(&client, &source, quant.as_deref())?;
+                let origin = match &target.hub {
+                    Some((repo, _)) => format!("{}@{}", repo.id, repo.commit),
+                    None => target.candidate.name.clone(),
+                };
+                // One line: fixtures are generated, not edited by hand.
+                println!(
+                    "{}",
+                    serde_json::json!({ "source": origin, "candidate": target.candidate })
+                );
+            }
             (Some(path), _) => {
                 let model = read_model(&path)?;
                 inspect(&model, &path, raw)?;
@@ -208,14 +247,14 @@ fn main() -> Result<()> {
             println!("Base flags: {}", describe_flags(&flags));
         }
         Command::Plan { model, knobs } => plan_only(&model, &knobs)?,
-        Command::Tune {
+        Command::Tune(TuneArgs {
             model,
             knobs,
             build,
             yes,
             out,
             skip_live_check,
-        } => tune(model, knobs, build, yes, out, skip_live_check)?,
+        }) => tune(model, knobs, build, yes, out, skip_live_check)?,
     }
     Ok(())
 }
@@ -239,6 +278,9 @@ fn inspect_remote(repo_id: &str, quant: Option<&str>, raw: bool) -> Result<()> {
     }
     for f in ggufs.mmproj.iter().chain(&ggufs.mtp) {
         println!("  {:<14} {:>9}  {}", "(sidecar)", fmt_gib(f.size), f.path);
+    }
+    for f in &ggufs.other {
+        println!("  {:<14} {:>9}  {}", "(not a quant)", fmt_gib(f.size), f.path);
     }
     let chosen = match quant {
         Some(label) => ggufs
@@ -342,6 +384,8 @@ fn inspect(
         fmt_gib(w.total_bytes),
         parts.join(", ")
     );
+    let sampling = gguf::recommended_sampling(&model.header);
+    println!("  Sampling      {}", describe_sampling(&sampling));
     let label = gguf::quant_label_from_path(path).unwrap_or_else(|| "unknown quant".into());
     println!(
         "  Quant         {label}, {:.2} bits per weight in the blocks",
@@ -707,6 +751,8 @@ struct Target {
     hub: Option<(hf::Repo, hf::RepoGgufs)>,
     /// Local models: the file.
     local: Option<PathBuf>,
+    /// The publisher's recommended sampling, from the file.
+    sampling: Vec<(&'static str, f64)>,
 }
 
 impl Target {
@@ -735,6 +781,23 @@ impl Target {
     }
 }
 
+/// How one quant's header differs from the layout the others share.
+fn layout_difference(meta: &ModelMetadata, shared: &ModelMetadata) -> String {
+    if meta.mtp_block_count != shared.mtp_block_count {
+        format!(
+            "{} MTP draft blocks instead of {}",
+            meta.mtp_block_count, shared.mtp_block_count
+        )
+    } else if meta.block_count != shared.block_count {
+        format!(
+            "{} blocks instead of {}",
+            meta.block_count, shared.block_count
+        )
+    } else {
+        "a different block layout".to_owned()
+    }
+}
+
 fn model_metadata(model: &GgufModel) -> Result<(ModelMetadata, WeightBreakdown)> {
     if model.header.get_str("general.architecture") == Some("clip") {
         bail!("this is a vision projector (mmproj), not a language model");
@@ -744,11 +807,12 @@ fn model_metadata(model: &GgufModel) -> Result<(ModelMetadata, WeightBreakdown)>
     Ok((meta, weights))
 }
 
-fn load_target(session: &Session, source: &Source, only_quant: Option<&str>) -> Result<Target> {
+fn load_target(client: &Client, source: &Source, only_quant: Option<&str>) -> Result<Target> {
     match source {
         Source::Local(path) => {
             let model = read_model(path)?;
             let (metadata, weights) = model_metadata(&model)?;
+            let sampling = llama_tuner::gguf::recommended_sampling(&model.header);
             let label =
                 llama_tuner::gguf::quant_label_from_path(path).unwrap_or_else(|| "local".into());
             let name = path
@@ -764,11 +828,12 @@ fn load_target(session: &Session, source: &Source, only_quant: Option<&str>) -> 
                 },
                 hub: None,
                 local: Some(path.clone()),
+                sampling,
             })
         }
         Source::Hub(id) => {
             let token = hf::token();
-            let repo = hf::fetch_repo(&session.client, id, "main", token.as_deref())?;
+            let repo = hf::fetch_repo(client, id, "main", token.as_deref())?;
             let ggufs = hf::classify(&repo);
             let has_q8 = ggufs
                 .quants
@@ -798,26 +863,63 @@ fn load_target(session: &Session, source: &Source, only_quant: Option<&str>) -> 
                     available.join(", ")
                 );
             }
-            println!(
+            // Progress goes to stderr, so `inspect --json` output stays clean.
+            eprintln!(
                 "Reading the headers of {} quant(s) of {id} (no model download yet)…",
                 quants.len()
             );
-            let models = hf::read_remote_models(&session.client, &repo, &quants, token.as_deref());
-            let mut metadata = None;
-            let mut variants = Vec::new();
+            let models = hf::read_remote_models(client, &repo, &quants, token.as_deref());
+            let mut read = Vec::new();
+            let mut failed = Vec::new();
             for (quant, model) in quants.iter().zip(models) {
-                match model.and_then(|m| model_metadata(&m)) {
-                    Ok((meta, weights)) => {
-                        metadata.get_or_insert(meta);
-                        variants.push(QuantVariant {
-                            label: quant.label.clone(),
-                            weights,
-                        });
+                // `and_then` runs only on success; the header is still at
+                // hand there for the sampling settings.
+                let parsed = model.and_then(|m| {
+                    let (meta, weights) = model_metadata(&m)?;
+                    let sampling = llama_tuner::gguf::recommended_sampling(&m.header);
+                    Ok((meta, weights, sampling))
+                });
+                match parsed {
+                    Ok((meta, weights, sampling)) => {
+                        read.push((quant.label.clone(), meta, weights, sampling))
                     }
-                    Err(err) => println!("  skipping {}: {err:#}", quant.label),
+                    Err(err) => failed.push((quant.label.clone(), err)),
                 }
             }
-            let metadata = metadata.with_context(|| format!("could not read any quant of {id}"))?;
+            if read.is_empty() && !failed.is_empty() {
+                // Every quant failed, usually for the same reason: say it
+                // once. `swap_remove` moves the element out without a clone.
+                let (label, err) = failed.swap_remove(0);
+                return Err(err.context(format!("cannot plan {id} ({label} and the other quants)")));
+            }
+            for (label, err) in &failed {
+                eprintln!("  skipping {label}: {err:#}");
+            }
+            // The planner needs one block layout for all quants. Uploads
+            // sometimes strip a part from a few files (unsloth's smallest
+            // Qwen3.8-27B quants have no MTP draft block), so keep the layout
+            // most quants share and name the others; `--quant` still plans
+            // any one of them on its own.
+            let shared = read
+                .iter()
+                .map(|(_, meta, ..)| meta)
+                .max_by_key(|meta| read.iter().filter(|(_, other, ..)| other == *meta).count())
+                .cloned()
+                .with_context(|| format!("could not read any quant of {id}"))?;
+            let mut sampling = None;
+            let mut variants = Vec::new();
+            for (label, meta, weights, file_sampling) in read {
+                if meta == shared {
+                    sampling.get_or_insert(file_sampling);
+                    variants.push(QuantVariant { label, weights });
+                } else {
+                    eprintln!(
+                        "  skipping {label}: its header differs from the other quants ({}); plan it alone with --quant {label}",
+                        layout_difference(&meta, &shared)
+                    );
+                }
+            }
+            let metadata = shared;
             Ok(Target {
                 candidate: ModelCandidate {
                     name: id.clone(),
@@ -826,6 +928,7 @@ fn load_target(session: &Session, source: &Source, only_quant: Option<&str>) -> 
                 },
                 hub: Some((repo, ggufs)),
                 local: None,
+                sampling: sampling.unwrap_or_default(),
             })
         }
     }
@@ -896,6 +999,8 @@ fn choose_model(session: &Session) -> Result<Source> {
 struct Choices {
     prefs: Preferences,
     workload: Workload,
+    /// `None` when the user chose the context; then `prefs` holds it.
+    context_goal: Option<ContextGoal>,
 }
 
 fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Choices> {
@@ -942,10 +1047,10 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
         None if ask => {
             let mut options = vec![
                 (
-                    "Coding & Agents (tool calls, reasoning, MTP drafts)",
+                    "Coding & Agents (tool calls, MTP drafts, aims for 30 tok/s)",
                     Workload::CodingAgents,
                 ),
-                ("Fast Chat (no thinking phase)", Workload::FastChat),
+                ("Chat (aims for 15 tok/s)", Workload::FastChat),
             ];
             if has_mmproj {
                 options.push(("Vision (attach the image projector)", Workload::Vision));
@@ -954,37 +1059,37 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
         }
         None => Workload::CodingAgents,
     };
-    let trained = target.candidate.metadata.context_length.max(1);
-    let default_context = if workload == Workload::CodingAgents {
-        65_536
+    let goal = if workload == Workload::CodingAgents {
+        solver::CODING_CONTEXT
     } else {
-        32_768
-    }
-    .min(trained);
-    let context_tokens = match knobs.context {
-        Some(c) => c,
+        solver::CHAT_CONTEXT
+    };
+    let trained = target.candidate.metadata.context_length;
+    // `None` stands for "let the tuner choose".
+    let context: Option<u32> = match knobs.context {
+        Some(c) => Some(c),
         None if ask => {
-            let all = [
+            let auto_label = format!(
+                "Auto (recommended): as much as fits, up to {}K, without slowing the model",
+                goal.steps(trained)[0] / 1024
+            );
+            let mut options: Vec<(&str, Option<u32>)> = vec![(auto_label.as_str(), None)];
+            let sizes = [
                 ("32K", 32_768),
                 ("64K", 65_536),
                 ("128K", 131_072),
                 ("256K", 262_144),
                 ("512K", 524_288),
             ];
-            let options: Vec<(&str, u32)> =
-                all.iter().copied().filter(|&(_, c)| c <= trained).collect();
-            let options = if options.is_empty() {
-                vec![("32K", 32_768)]
-            } else {
-                options
-            };
-            let default = options
-                .iter()
-                .position(|&(_, c)| c == default_context)
-                .unwrap_or(0);
-            select("Context window:", &options, default)?
+            options.extend(
+                sizes
+                    .iter()
+                    .filter(|&&(_, c)| trained == 0 || c <= trained)
+                    .map(|&(label, c)| (label, Some(c))),
+            );
+            select("Context window:", &options, 0)?
         }
-        None => default_context,
+        None => None,
     };
     let headroom = match knobs.headroom {
         Some(HeadroomArg::Aggressive) => Headroom::Aggressive,
@@ -1008,7 +1113,9 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
         prefs: Preferences {
             headroom,
             priority,
-            context_tokens,
+            // With the context left to the tuner, the solver tries sizes
+            // from the goal; this is only its floor.
+            context_tokens: context.unwrap_or(goal.floor),
             display_vram_reserve_override: knobs.display_reserve.map(|g| g * GIB),
             mtp: workload == Workload::CodingAgents,
             speed_floor_tps: if workload == Workload::CodingAgents {
@@ -1018,19 +1125,27 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
             },
         },
         workload,
+        context_goal: context.is_none().then_some(goal),
     })
 }
 
 // ---- planning -------------------------------------------------------------
 
 /// Solves, keeping MTP only if the chosen quant carries the draft layer.
+/// With a context goal the solver chooses the context too; without one it
+/// uses `prefs.context_tokens`.
 fn solve(
     hw: &HardwareProfile,
     target: &Target,
     prefs: &Preferences,
     base: &BaseFlags,
+    goal: Option<ContextGoal>,
 ) -> Result<LaunchPlan> {
-    let mut plan = solver::solve(hw, &target.candidate, prefs, base)?;
+    let run = |prefs: &Preferences| match goal {
+        Some(goal) => solver::solve_auto_context(hw, &target.candidate, prefs, base, goal),
+        None => solver::solve(hw, &target.candidate, prefs, base),
+    };
+    let mut plan = run(prefs)?;
     let has_mtp = target
         .candidate
         .variants
@@ -1038,17 +1153,70 @@ fn solve(
         .find(|v| v.label == plan.quant)
         .is_some_and(|v| v.weights.mtp_bytes > 0);
     if plan.mtp && !has_mtp {
-        plan = solver::solve(
-            hw,
-            &target.candidate,
-            &Preferences {
-                mtp: false,
-                ..prefs.clone()
-            },
-            base,
-        )?;
+        plan = run(&Preferences {
+            mtp: false,
+            ..prefs.clone()
+        })?;
     }
+    plan.notes.push(sampling_note(&target.sampling));
     Ok(plan)
+}
+
+/// The plan for the same quant at the next shorter context the goal
+/// allows, for when llama.cpp's own estimate says the plan does not fit.
+/// `None` without a goal, at the goal's floor, or if no shorter context
+/// keeps the quant (which is already downloaded).
+fn at_shorter_context(
+    hw: &HardwareProfile,
+    target: &Target,
+    prefs: &Preferences,
+    base: &BaseFlags,
+    goal: Option<ContextGoal>,
+    plan: &LaunchPlan,
+) -> Option<LaunchPlan> {
+    let goal = goal?;
+    goal.steps(target.candidate.metadata.context_length)
+        .into_iter()
+        .filter(|&c| c < plan.context_tokens)
+        .find_map(|context_tokens| {
+            let fixed = Preferences {
+                context_tokens,
+                ..prefs.clone()
+            };
+            let mut shorter = solve(hw, target, &fixed, base, None).ok()?;
+            (shorter.quant == plan.quant).then(|| {
+                shorter.notes.push(format!(
+                    "The context is {context_tokens} tokens: llama.cpp's own estimate showed {} would not fit. `--context` sets another size.",
+                    plan.context_tokens
+                ));
+                shorter
+            })
+        })
+}
+
+/// `temp 1.0, top-k 20, top-p 0.95`, or a statement that the file has none.
+fn describe_sampling(sampling: &[(&str, f64)]) -> String {
+    if sampling.is_empty() {
+        return "none recommended in the file".into();
+    }
+    sampling
+        .iter()
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Where the server's sampling comes from. The launcher sets none: good
+/// values differ by model, and llama.cpp applies the file's own.
+fn sampling_note(sampling: &[(&str, f64)]) -> String {
+    if sampling.is_empty() {
+        "Sampling: the file recommends no settings, so llama.cpp's defaults apply unless your client sends its own. If the model card recommends values, set them in your client or pass them to the launcher (e.g. --temp 0.6).".into()
+    } else {
+        format!(
+            "Sampling: the publisher's recommended settings from the file ({}), which llama.cpp applies unless your client sends its own.",
+            describe_sampling(sampling)
+        )
+    }
 }
 
 /// Whether the vision projector must stay on the CPU: it may use the first
@@ -1070,7 +1238,12 @@ fn mmproj_on_cpu(
     };
     gpu.vram_total_bytes = gpu.vram_total_bytes.saturating_sub(extra);
     gpu.vram_free_bytes = gpu.vram_free_bytes.map(|f| f.saturating_sub(extra));
-    match solve(&trial, target, prefs, base) {
+    // The same context as the plan, so only the projector's room differs.
+    let prefs = Preferences {
+        context_tokens: plan.context_tokens,
+        ..prefs.clone()
+    };
+    match solve(&trial, target, &prefs, base, None) {
         Ok(p) => {
             !(p.quant == plan.quant
                 && p.gpu_layers == plan.gpu_layers
@@ -1142,9 +1315,19 @@ fn plan_only(model: &str, knobs: &Knobs) -> Result<()> {
             BaseFlags::default()
         }
     };
-    let target = load_target(&session, &parse_source(model)?, knobs.quant.as_deref())?;
+    let target = load_target(
+        &session.client,
+        &parse_source(model)?,
+        knobs.quant.as_deref(),
+    )?;
     let choices = choose_knobs(&session, knobs, &target)?;
-    let plan = solve(&session.hw, &target, &choices.prefs, &base)?;
+    let plan = solve(
+        &session.hw,
+        &target,
+        &choices.prefs,
+        &base,
+        choices.context_goal,
+    )?;
     print_plan(&plan, &target);
     Ok(())
 }
@@ -1166,7 +1349,7 @@ fn tune(
         Some(text) => parse_source(&text)?,
         None => choose_model(&session)?,
     };
-    let target = load_target(&session, &source, knobs.quant.as_deref())?;
+    let target = load_target(&session.client, &source, knobs.quant.as_deref())?;
     let choices = choose_knobs(&session, &knobs, &target)?;
 
     println!("\nStep 1: llama.cpp");
@@ -1175,7 +1358,13 @@ fn tune(
     let base = session.benchmark(false, true)?;
 
     println!("\nStep 3: plan");
-    let mut plan = solve(&session.hw, &target, &choices.prefs, &base)?;
+    let mut plan = solve(
+        &session.hw,
+        &target,
+        &choices.prefs,
+        &base,
+        choices.context_goal,
+    )?;
     let mut mmproj_file = None;
     let mut mmproj_cpu = false;
     if choices.workload == Workload::Vision {
@@ -1256,7 +1445,17 @@ fn tune(
     // Step 5: check the plan with llama.cpp itself.
     println!("\nStep 4: check");
     let install = session.install()?.clone();
-    let fitted = check_plan(&install, &mut plan, &model_path, &target)?;
+    let shorter = |plan: &LaunchPlan| {
+        at_shorter_context(
+            &session.hw,
+            &target,
+            &choices.prefs,
+            &base,
+            choices.context_goal,
+            plan,
+        )
+    };
+    let fitted = check_plan(&install, &mut plan, &model_path, &target, &shorter)?;
     let alias = target.alias(&plan.quant);
     let parts = SpecParts {
         server: install.binary("llama-server"),
@@ -1305,7 +1504,7 @@ fn tune(
         }
         if let Some(tps) = plan.predicted_tps {
             println!(
-                "  The plan predicted about {tps:.0} tok/s sustained. A 128-token check runs in the first few seconds, which on some machines (an M2 Max for one) are faster than what follows."
+                "  The plan predicted about {tps:.0} tok/s sustained. A 128-token check runs in the first few seconds, which on many machines are faster than what follows, before power or heat limits apply."
             );
         }
     }
@@ -1359,16 +1558,52 @@ impl SpecParts {
     }
 }
 
-/// Compares the plan with llama.cpp's own memory estimate and switches to
-/// llama.cpp's fitter if it does not fit. Returns whether it switched.
+/// Compares the plan with llama.cpp's own memory estimate. If it does not
+/// fit, first tries the same quant at a shorter context (when the tuner
+/// chose the context, `shorter` offers one), so a longer context never
+/// costs placement; then switches to llama.cpp's fitter. Returns whether it
+/// switched to the fitter.
+///
+/// `&dyn Fn(...)` is a borrowed closure: the caller's environment (the
+/// hardware, the model, the preferences) stays with the caller.
 fn check_plan(
     install: &github::Install,
     plan: &mut LaunchPlan,
     model: &Path,
     target: &Target,
+    shorter: &dyn Fn(&LaunchPlan) -> Option<LaunchPlan>,
 ) -> Result<bool> {
     let exe = install.binary("llama-fit-params");
-    let uses = match validate::fit_print(&exe, plan, model) {
+    loop {
+        if fits_estimate(&exe, plan, model, target, install)? {
+            return Ok(false);
+        }
+        match shorter(plan) {
+            Some(next) => {
+                println!(
+                    "  Trying {} tokens of context with the same placement rules…",
+                    next.context_tokens
+                );
+                *plan = next;
+            }
+            None => break,
+        }
+    }
+    println!("  Asking llama.cpp's fitter for a placement instead…");
+    let fit = validate::fit_placement(&exe, plan, model)?;
+    validate::adopt(plan, fit);
+    Ok(true)
+}
+
+/// Prints llama.cpp's estimate for `plan` and whether it fits.
+fn fits_estimate(
+    exe: &Path,
+    plan: &LaunchPlan,
+    model: &Path,
+    target: &Target,
+    install: &github::Install,
+) -> Result<bool> {
+    let uses = match validate::fit_print(exe, plan, model) {
         Ok(uses) => uses,
         Err(err) => {
             if format!("{err:#}").contains("unknown model architecture") {
@@ -1394,7 +1629,7 @@ fn check_plan(
     }
     if over.is_empty() {
         println!("  The plan fits llama.cpp's estimate.");
-        return Ok(false);
+        return Ok(true);
     }
     for o in &over {
         println!(
@@ -1404,8 +1639,5 @@ fn check_plan(
             fmt_gib(o.usable_bytes)
         );
     }
-    println!("  Asking llama.cpp's fitter for a placement instead…");
-    let fit = validate::fit_placement(&exe, plan, model)?;
-    validate::adopt(plan, fit);
-    Ok(true)
+    Ok(false)
 }

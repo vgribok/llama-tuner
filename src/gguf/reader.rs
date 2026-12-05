@@ -44,6 +44,9 @@ pub enum GgufError {
     UnsupportedVersion(u32),
     #[error("malformed GGUF header: {0}")]
     Malformed(String),
+    /// A well-formed file that current llama.cpp cannot load.
+    #[error("{0}")]
+    Unsupported(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -557,6 +560,22 @@ pub(crate) mod tests {
         pub(crate) fn u32(mut self, key: &str, v: u32) -> Self {
             put_str(&mut self.kv, key);
             self.kv.extend(4u32.to_le_bytes());
+            self.kv.extend(v.to_le_bytes());
+            self.kv_count += 1;
+            self
+        }
+
+        pub(crate) fn i32(mut self, key: &str, v: i32) -> Self {
+            put_str(&mut self.kv, key);
+            self.kv.extend(5u32.to_le_bytes());
+            self.kv.extend(v.to_le_bytes());
+            self.kv_count += 1;
+            self
+        }
+
+        pub(crate) fn f32(mut self, key: &str, v: f32) -> Self {
+            put_str(&mut self.kv, key);
+            self.kv.extend(6u32.to_le_bytes());
             self.kv.extend(v.to_le_bytes());
             self.kv_count += 1;
             self

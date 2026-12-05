@@ -73,6 +73,34 @@ impl ModelMetadata {
         let num32 = |suffix: &str| num(suffix).map(|v| v.min(u64::from(u32::MAX)) as u32);
 
         let total_blocks = num32("block_count").ok_or_else(|| missing(&key("block_count")))?;
+        // Looped models run some or all blocks several times per token,
+        // reading their weights again on each pass, and give every pass its
+        // own cache. llama.cpp expands the layer list to one cache slot per
+        // pass, and `-ngl` and `-ts` count those slots: `n + (count - 1) *
+        // (end - start)` for `loop.start`..`loop.end` run `loop.count` times
+        // (src/models/inkling2-loop.cpp), `n * num_loops` when every block
+        // repeats (src/models/nanbeige.cpp). Planned as the file's `n`
+        // blocks, the cache and bytes per token come out too small and
+        // "every layer on the GPU" leaves the first blocks on the CPU, so
+        // refuse until the planner models the passes.
+        let looped = match (num("loop.count"), num("num_loops")) {
+            (Some(passes), _) => Some(format!(
+                "blocks {}-{} run up to {passes} times per token",
+                num("loop.start").unwrap_or(0),
+                num("loop.end").unwrap_or(0).saturating_sub(1)
+            )),
+            (None, Some(passes)) if passes > 1 => {
+                Some(format!("every block runs {passes} times per token"))
+            }
+            _ => None,
+        };
+        if let Some(how) = looped {
+            return Err(GgufError::Unsupported(format!(
+                "this is a looped model: {how}, each pass with its own cache. llama-tuner cannot \
+                 plan looped models yet; llama-server's own fitter can (`llama-server -m <file> \
+                 --fit on`)"
+            )));
+        }
         let mtp_block_count = num32("nextn_predict_layers").unwrap_or(0).min(total_blocks);
         let block_count = total_blocks - mtp_block_count;
         let n = block_count as usize;
@@ -346,6 +374,26 @@ impl WeightBreakdown {
         if !has_output_weight {
             w.output_bytes += w.token_embd_bytes;
         }
+        if meta.expert_count > 0 && w.expert_bytes() == 0 {
+            // Files converted before April 2024 store each expert as its own
+            // tensor (`blk.0.ffn_down.3.weight`). llama.cpp now requires the
+            // merged `ffn_*_exps` tensors and refuses to load these.
+            let split = tensors
+                .iter()
+                .any(|t| block_tensor(&t.name).is_some_and(|(_, tensor)| is_split_expert(tensor)));
+            return Err(GgufError::Unsupported(if split {
+                "this file stores each expert as a separate tensor, a layout from before \
+                 April 2024 that current llama.cpp no longer loads; choose a newer GGUF \
+                 conversion of this model"
+                    .into()
+            } else {
+                format!(
+                    "the header declares {} experts but the file has no expert tensors \
+                     llama.cpp recognises",
+                    meta.expert_count
+                )
+            }));
+        }
         Ok(w)
     }
 
@@ -374,6 +422,16 @@ fn block_tensor(name: &str) -> Option<(usize, &str)> {
     Some((block.parse().ok()?, tensor))
 }
 
+/// `ffn_gate.3.weight`: one expert of the pre-2024 split layout.
+fn is_split_expert(tensor: &str) -> bool {
+    ["ffn_gate.", "ffn_down.", "ffn_up."].iter().any(|p| {
+        tensor
+            .strip_prefix(p)
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// Mirrors llama.cpp's `LLM_FFN_EXPS_REGEX`, `\.ffn_(up|down|gate|gate_up)_(ch|)exps`.
 /// Shared experts (`_shexp`) and the router (`ffn_gate_inp`) do not match.
 fn is_routed_expert(tensor: &str) -> bool {
@@ -387,6 +445,27 @@ fn is_routed_expert(tensor: &str) -> bool {
 }
 
 /// The quant label from a file name:
+/// Sampling settings the model's publisher put in the file
+/// (`general.sampling.*`), as `(name, value)` in llama.cpp's flag spelling:
+/// `[("temp", 1.0), ("top-k", 20.0), ("top-p", 0.95)]`. llama.cpp applies
+/// these itself unless a command-line flag overrides them.
+pub fn recommended_sampling(file: &GgufFile) -> Vec<(&'static str, f64)> {
+    const KEYS: &[(&str, &str)] = &[
+        ("temp", "temp"),
+        ("top_k", "top-k"),
+        ("top_p", "top-p"),
+        ("min_p", "min-p"),
+        ("penalty_repeat", "repeat-penalty"),
+    ];
+    KEYS.iter()
+        .filter_map(|&(key, flag)| {
+            let value = file.get(&format!("general.sampling.{key}"))?.as_f64()?;
+            // Stored as f32: 0.95 reads back as 0.949999988.
+            Some((flag, (value * 1000.0).round() / 1000.0))
+        })
+        .collect()
+}
+
 /// `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` → `UD-Q6_K_XL`.
 pub fn quant_label_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
@@ -395,13 +474,18 @@ pub fn quant_label_from_path(path: &Path) -> Option<String> {
         Some((prefix, _, _)) => prefix,
         None => name.strip_suffix(".gguf")?,
     };
-    let parts: Vec<&str> = stem.split('-').collect();
+    // Most uploaders separate the quant with '-' (`Llama-3.1-8B-Q4_K_M`);
+    // TheBloke-style names use '.' (`mixtral-8x7b-instruct-v0.1.Q5_K_M`).
+    let parts: Vec<&str> = stem.split(['-', '.']).collect();
     let looks_like_quant = |p: &str| {
         let p = p.to_ascii_uppercase();
         (p.starts_with('Q') && p[1..].starts_with(|c: char| c.is_ascii_digit()))
             || p.starts_with("IQ")
             || p.starts_with("TQ")
-            || matches!(p.as_str(), "F16" | "BF16" | "F32" | "MXFP4" | "NVFP4")
+            || matches!(p.as_str(), "F16" | "BF16" | "F32")
+            // Also `MXFP4_MOE`: MXFP4 experts, other tensors at higher precision.
+            || p.starts_with("MXFP4")
+            || p.starts_with("NVFP4")
     };
     let i = parts.iter().rposition(|p| looks_like_quant(p))?;
     // Unsloth "UD-" (dynamic) quants keep their prefix.
@@ -446,6 +530,82 @@ mod tests {
             .tensor("output_norm.weight", &[2048], 0)
             .build();
         reader::parse(bytes.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn reads_the_publishers_sampling_settings() {
+        let bytes = HeaderBuilder::default()
+            .str("general.architecture", "llama")
+            .f32("general.sampling.temp", 1.0)
+            .i32("general.sampling.top_k", 20)
+            .f32("general.sampling.top_p", 0.95)
+            .build();
+        let file = reader::parse(bytes.as_slice()).unwrap();
+        assert_eq!(
+            recommended_sampling(&file),
+            [("temp", 1.0), ("top-k", 20.0), ("top-p", 0.95)]
+        );
+        let bare = HeaderBuilder::default()
+            .str("general.architecture", "llama")
+            .build();
+        assert!(recommended_sampling(&reader::parse(bare.as_slice()).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn refuses_the_split_expert_layout_llama_cpp_no_longer_loads() {
+        // TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF (December 2023) stores
+        // `blk.N.ffn_down.E.weight` per expert; current llama.cpp requires
+        // `blk.N.ffn_down_exps.weight` and fails to load such files.
+        let bytes = HeaderBuilder::default()
+            .str("general.architecture", "llama")
+            .u32("llama.block_count", 1)
+            .u32("llama.attention.head_count_kv", 8)
+            .u32("llama.expert_count", 8)
+            .u32("llama.expert_used_count", 2)
+            .tensor("blk.0.attn_q.weight", &[64, 64], 0)
+            .tensor("blk.0.ffn_gate_inp.weight", &[64, 8], 0)
+            .tensor("blk.0.ffn_down.0.weight", &[128, 64], 0)
+            .tensor("blk.0.ffn_down.1.weight", &[128, 64], 0)
+            .build();
+        let file = reader::parse(bytes.as_slice()).unwrap();
+        let meta = ModelMetadata::from_gguf(&file).unwrap();
+        let err = WeightBreakdown::from_tensors(&meta, &file.tensors).unwrap_err();
+        assert!(matches!(err, GgufError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("newer GGUF conversion"), "{err}");
+    }
+
+    #[test]
+    fn refuses_looped_models() {
+        // A looped model's cache and layer count are not its blocks', so a
+        // plan from the blocks alone would be wrong; it must be refused with
+        // the reason, whatever the architecture is called.
+        let bytes = HeaderBuilder::default()
+            .str("general.architecture", "anyloop")
+            .u32("anyloop.block_count", 24)
+            .u32("anyloop.attention.head_count_kv", 8)
+            .u32("anyloop.loop.start", 8)
+            .u32("anyloop.loop.end", 16)
+            .u32("anyloop.loop.count", 3)
+            .tensor("blk.0.attn_q.weight", &[64, 64], 0)
+            .build();
+        let file = reader::parse(bytes.as_slice()).unwrap();
+        let err = ModelMetadata::from_gguf(&file).unwrap_err();
+        assert!(matches!(err, GgufError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("looped"), "{err}");
+
+        // Every block repeated (`num_loops`); one pass is an ordinary model.
+        let whole = |loops: u32| {
+            let bytes = HeaderBuilder::default()
+                .str("general.architecture", "anyloop")
+                .u32("anyloop.block_count", 24)
+                .u32("anyloop.attention.head_count_kv", 8)
+                .u32("anyloop.num_loops", loops)
+                .tensor("blk.0.attn_q.weight", &[64, 64], 0)
+                .build();
+            ModelMetadata::from_gguf(&reader::parse(bytes.as_slice()).unwrap())
+        };
+        assert!(matches!(whole(2), Err(GgufError::Unsupported(_))));
+        assert!(whole(1).is_ok());
     }
 
     #[test]
@@ -596,10 +756,19 @@ mod tests {
         );
         assert_eq!(label("gpt-oss-20b-MXFP4.gguf").as_deref(), Some("MXFP4"));
         assert_eq!(
+            label("GLM-4.7-Flash-MXFP4_MOE.gguf").as_deref(),
+            Some("MXFP4_MOE")
+        );
+        assert_eq!(
             label("Llama-3.3-70B-Instruct-IQ3_M.gguf").as_deref(),
             Some("IQ3_M")
         );
         assert_eq!(label("mmproj-BF16.gguf").as_deref(), Some("BF16"));
+        // TheBloke's naming, used by thousands of older repos.
+        assert_eq!(
+            label("mixtral-8x7b-instruct-v0.1.Q5_K_M.gguf").as_deref(),
+            Some("Q5_K_M")
+        );
         assert_eq!(label("model.gguf"), None);
     }
 

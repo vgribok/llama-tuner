@@ -130,6 +130,10 @@ fn run_fit_params(exe: &Path, args: &[String]) -> Result<String> {
 
 /// llama.cpp's memory estimate for the plan exactly as the launcher pins it.
 pub fn fit_print(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<Vec<DeviceUse>> {
+    // llama-fit-params does not accept `--kv-unified` (common/arg.cpp lists
+    // it for the server, not this tool), so it sizes one cache per slot. The
+    // total is the same for full attention and slightly larger for sliding
+    // windows ((slots − 1) extra micro-batches), which errs on the safe side.
     let mut args = emitter::placement_args(plan, model);
     args.extend([
         "-np".to_owned(),
@@ -206,6 +210,9 @@ pub fn fit_placement(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<FitA
         "-np".to_owned(),
         SERVER_SLOTS.to_string(),
     ];
+    if let Some(ubatch) = plan.ubatch {
+        args.extend(["-ub".to_owned(), ubatch.to_string()]);
+    }
     if !plan.fit_target_mib.is_empty() {
         args.push("--fit-target".to_owned());
         args.push(

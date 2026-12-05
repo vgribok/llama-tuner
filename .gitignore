@@ -95,3 +95,11 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+
+# ==============================================================================
+# llama-tuner
+# ==============================================================================
+# Launchers written by `llama-tuner tune` into the folder it runs in; they
+# hold paths on the machine that wrote them.
+start-llama-server.sh
+start-llama-server.ps1

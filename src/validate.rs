@@ -232,6 +232,8 @@ pub fn adopt(plan: &mut LaunchPlan, fit: FitArgs) {
             .unwrap_or_default()
     ));
     plan.gpu_layers = fit.gpu_layers;
+    // The prediction was for the solver's placement, not this one.
+    plan.predicted_tps = None;
     plan.tensor_split = fit.tensor_split;
     plan.tensor_overrides = fit.tensor_overrides;
     plan.context_tokens = fit.context_tokens.max(1).min(plan.context_tokens);

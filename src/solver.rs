@@ -3,26 +3,33 @@
 //!
 //! The solver is pure (no I/O), so every rule is unit-tested. Its inputs are
 //! the hardware profile, the GGUF figures of each available quant, the user's
-//! preferences, and the flags the benchmark sweep chose. It works in four steps:
+//! preferences, and what the benchmark chose and measured. It works in five
+//! steps:
 //!
 //! 1. **Budget** ([`memory_budget`]). Each GPU may use what is free now minus
 //!    a margin. A GPU that drives monitors also keeps a desktop allowance free.
 //!    RAM keeps the headroom preset free, and never less than 4 GiB for the OS.
 //!    Apple Silicon has one shared pool, so it is counted once.
 //! 2. **Candidates.** Each quant gets a tier from its bits per weight (BPW).
-//!    The user's tier is tried first, best BPW first; lighter tiers follow.
 //! 3. **Placement.** llama.cpp assigns whole layers to devices in order: the
 //!    first `L` blocks to the CPU, then a contiguous run on each GPU, with the
 //!    output layer on the last GPU used. The solver tries, in order: everything
 //!    on GPUs; the routed MoE experts of more and more blocks moved to RAM
 //!    (`-ot`); then whole blocks moved to the CPU (`-ngl`). Each GPU is checked
-//!    against its own budget, and the fastest GPU is filled first.
-//! 4. **Flags.** Layer counts for `--tensor-split`, `--fit-target` margins,
+//!    against its own budget, and the fastest GPU is filled first. Each
+//!    placement also gets a predicted generation speed: bytes read per token
+//!    on each device over that device's measured bandwidth.
+//! 4. **Choice.** With a fixed tier, the best quant of that tier that fits,
+//!    then lighter tiers. With Auto (the default), the heaviest quant from 4
+//!    bits up to the Q6 class that fits in GPU memory and is predicted to
+//!    reach the workload's speed floor (`auto_pick`).
+//! 5. **Flags.** Layer counts for `--tensor-split`, `--fit-target` margins,
 //!    threads, and mmap/lazy loading.
 //!
 //! These are estimates made before download. Once the model is on disk,
-//! llama.cpp's own fitter (`--fit`, on by default) measures exactly, and
-//! [`LaunchPlan::fit_target_mib`] hands it our per-GPU margins.
+//! `validate.rs` checks the placement against llama.cpp's own per-device
+//! estimate and, if it does not fit, lets llama.cpp's fitter place the model
+//! with the margins in [`LaunchPlan::fit_target_mib`].
 
 use std::ops::Range;
 
@@ -64,6 +71,33 @@ pub const LAZY_TENSOR_BYTES: u64 = 4 * GIB;
 /// Above Q8_0's 8.5 bits per weight, quality no longer improves measurably.
 /// F16 and BF16 score the same as Q8_0, so the smaller file wins.
 const MAX_USEFUL_BPW: f64 = 8.5;
+
+/// Auto's ceiling: the Q6 class (Q6_K is 6.56 bits, UD-Q6_K_XL 6.69), not
+/// Q8_0 (8.5). Above Q6 the quality gain is small: Unsloth's measurements
+/// for Qwen3.5-35B-A3B put the mean KL divergence from the full-precision
+/// model at 0.0041 for Q6_K_XL and 0.0026 for Q8_K_XL. The costs are a file
+/// 15–30% larger to download and hold in memory and, for dense models,
+/// about 28% more bytes read per token and so slower generation. (Sparse
+/// MoE models read only their active experts, so there the speed cost is
+/// small: Qwen4-35B-A3B's Q8_0 reads 6% more per token than its UD-Q6_K_XL.)
+/// Max Quality still picks Q8_0.
+pub const AUTO_MAX_BPW: f64 = 7.0;
+
+/// Auto's floor, and the Balanced tier's lower edge. Below 4 bits, drift
+/// from the full-precision model grows quickly: 0.0192 at Q4_K_M, 0.050 at
+/// IQ3_XXS and 0.097 at Q2_K_XL in the same measurements. Auto goes lower
+/// only if nothing at 4 bits or more fits.
+pub const AUTO_MIN_BPW: f64 = 4.0;
+
+/// Generation speed Auto aims for with the Coding & Agents workload, in
+/// tokens per second. A judgment, not a standard: an agent turn often
+/// writes 500–2000 tokens (reasoning, tool calls, code), so 30 tok/s keeps
+/// a turn to about a minute at worst.
+pub const CODING_SPEED_FLOOR_TPS: u32 = 30;
+
+/// Speed Auto aims for with chat and vision. Reading speed is about 5–7
+/// tokens per second; 15 leaves room for a model that thinks first.
+pub const CHAT_SPEED_FLOOR_TPS: u32 = 15;
 
 /// Keeps per-layer token embeddings (Engram / PLE tables) in system RAM.
 ///
@@ -120,37 +154,74 @@ impl Headroom {
     }
 }
 
-/// Quality-versus-footprint preference (Requirements §4.3).
+/// The quality tier of one quant (Requirements §4.3).
 ///
 /// Tiers are bands of bits per weight in the repeating blocks, so any repo's
 /// naming works: Max Quality holds Q5–Q8 (≥ 5.25), Balanced holds the Q4 and
 /// IQ4 family (≥ 4.0), and Max Speed holds everything smaller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum QualityPriority {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityTier {
     MaxQuality,
-    #[default]
     Balanced,
     MaxSpeed,
 }
 
-impl QualityPriority {
+impl QualityTier {
     pub fn for_bits_per_weight(bpw: f64) -> Self {
         if bpw >= 5.25 {
             Self::MaxQuality
-        } else if bpw >= 4.0 {
+        } else if bpw >= AUTO_MIN_BPW {
             Self::Balanced
         } else {
             Self::MaxSpeed
         }
     }
 
-    /// This tier, then the lighter tiers the solver may fall back to. Never
-    /// a heavier one: the user asked for at most this footprint.
-    fn fallback_chain(self) -> &'static [QualityPriority] {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::MaxQuality => &[Self::MaxQuality, Self::Balanced, Self::MaxSpeed],
-            Self::Balanced => &[Self::Balanced, Self::MaxSpeed],
-            Self::MaxSpeed => &[Self::MaxSpeed],
+            Self::MaxQuality => "Max Quality",
+            Self::Balanced => "Balanced",
+            Self::MaxSpeed => "Max Speed",
+        }
+    }
+}
+
+/// What the user asked for: a tier, or Auto, which reads the hardware.
+///
+/// Two enums rather than one: a quant always has one of the three tiers, and
+/// keeping `Auto` out of [`QualityTier`] means the compiler rejects any code
+/// that tries to label a quant with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QualityPriority {
+    /// The best quality that fits in GPU memory and still generates at
+    /// least [`Preferences::speed_floor_tps`]; see `auto_pick`.
+    #[default]
+    Auto,
+    MaxQuality,
+    Balanced,
+    MaxSpeed,
+}
+
+impl QualityPriority {
+    /// For a fixed tier: that tier, then the lighter tiers the solver may
+    /// fall back to. Never a heavier one: the user asked for at most this
+    /// footprint. Auto considers every tier.
+    fn tiers(self) -> &'static [QualityTier] {
+        use QualityTier::*;
+        match self {
+            Self::Auto | Self::MaxQuality => &[MaxQuality, Balanced, MaxSpeed],
+            Self::Balanced => &[Balanced, MaxSpeed],
+            Self::MaxSpeed => &[MaxSpeed],
+        }
+    }
+
+    /// The tier the user asked for, if they asked for one.
+    fn tier(self) -> Option<QualityTier> {
+        match self {
+            Self::Auto => None,
+            Self::MaxQuality => Some(QualityTier::MaxQuality),
+            Self::Balanced => Some(QualityTier::Balanced),
+            Self::MaxSpeed => Some(QualityTier::MaxSpeed),
         }
     }
 }
@@ -195,6 +266,9 @@ pub struct Preferences {
     /// Use the model's MTP layers for speculative decoding (the "Coding &
     /// Agents" workload). Ignored if the model has none.
     pub mtp: bool,
+    /// Generation speed Auto aims for, in tokens per second (set from the
+    /// workload: [`CODING_SPEED_FLOOR_TPS`] or [`CHAT_SPEED_FLOOR_TPS`]).
+    pub speed_floor_tps: u32,
 }
 
 impl Default for Preferences {
@@ -205,26 +279,55 @@ impl Default for Preferences {
             context_tokens: 32_768,
             display_vram_reserve_override: None,
             mtp: false,
+            speed_floor_tps: CODING_SPEED_FLOOR_TPS,
         }
     }
 }
 
-/// Hardware-optimal flags locked in by the `llama-bench` sweep (`bench.rs`).
+/// Hardware-optimal flags locked in by the `llama-bench` sweep (`bench.rs`),
+/// plus the memory bandwidth it measured.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseFlags {
     /// Winning thread count; `None` means "use the performance-core count".
     pub threads: Option<u32>,
     pub flash_attn: bool,
     pub kv_cache_type: KvCacheType,
+    /// Empty without a benchmark, and then speeds are not predicted.
+    pub bandwidth: MeasuredBandwidth,
 }
 
+// Written out rather than derived: a derived `Default` would set
+// `flash_attn` to `false`, and llama.cpp's own default is on.
 impl Default for BaseFlags {
     fn default() -> Self {
         Self {
             threads: None,
             flash_attn: true,
             kv_cache_type: KvCacheType::F16,
+            bandwidth: MeasuredBandwidth::default(),
         }
+    }
+}
+
+/// Memory bandwidth the benchmark achieved, in GB/s: generation speed times
+/// the bytes each token reads, once speed has settled. It is well below the
+/// spec-sheet figure (an M2 Max sustained about 143 of its 400 GB/s), so
+/// only measured values are used to predict speed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MeasuredBandwidth {
+    /// `(llama.cpp device, GB/s)`, e.g. `("CUDA0", 804)`.
+    pub gpus: Vec<(String, u32)>,
+    /// The CPU reading system RAM (`-ngl 0`).
+    pub cpu: Option<u32>,
+}
+
+impl MeasuredBandwidth {
+    fn gpu(&self, hw: &HardwareProfile, gpu_index: usize) -> Option<u32> {
+        let device = hw.gpus.get(gpu_index)?.backend_device.as_deref()?;
+        self.gpus
+            .iter()
+            .find(|(name, _)| name == device)
+            .map(|&(_, gbps)| gbps)
     }
 }
 
@@ -283,8 +386,13 @@ pub struct MemoryEstimate {
 pub struct LaunchPlan {
     pub quant: String,
     pub bits_per_weight: f64,
-    pub tier: QualityPriority,
+    pub tier: QualityTier,
     pub backend: Backend,
+    /// Predicted generation speed early in a conversation, in tokens per
+    /// second, without MTP drafting. `None` without benchmark measurements.
+    /// Speed drops as the context fills, because every token also reads the
+    /// KV cache.
+    pub predicted_tps: Option<f64>,
     /// Context window after clamping to the model's trained maximum (`-c`).
     pub context_tokens: u32,
     /// `-ngl`. llama.cpp counts the output layer and any MTP blocks as layers,
@@ -516,6 +624,11 @@ struct Footprint<'a> {
     output_cache: u64,
     /// Logits buffers: the main context, plus the draft context with MTP.
     logits: u64,
+    /// Routed experts one token activates, as `(used, count)`.
+    active_experts: (u64, u64),
+    /// Per main block: recurrent state read and written for each token
+    /// (f32, one sequence). 0 for attention blocks.
+    state_traffic: Vec<u64>,
 }
 
 impl Footprint<'_> {
@@ -527,13 +640,63 @@ impl Footprint<'_> {
     ) -> Footprint<'a> {
         let logits = u64::from(meta.vocab_size) * UBATCH_TOKENS * 4;
         let mtp = mtp_cache.is_some();
+        let state = 2 * meta.recurrent_state_elements * 4;
         Footprint {
             weights,
             cache,
             output_weights: weights.output_bytes + if mtp { weights.mtp_bytes } else { 0 },
             output_cache: mtp_cache.unwrap_or(0),
             logits: if mtp { 2 * logits } else { logits },
+            active_experts: (
+                u64::from(meta.expert_used_count),
+                u64::from(meta.expert_count),
+            ),
+            state_traffic: meta
+                .blocks
+                .iter()
+                .map(|b| match b {
+                    BlockMemory::Recurrent => state,
+                    _ => 0,
+                })
+                .collect(),
         }
+    }
+
+    // ---- bytes read per generated token, for speed predictions ----------
+    //
+    // Generation is limited by memory bandwidth: each token reads every
+    // weight it uses once. The input embeddings contribute a single row
+    // each and are left out. The KV cache is left out too, which makes
+    // these figures right for the start of a conversation and optimistic
+    // once the context fills.
+
+    /// Everything in block `b` except the routed experts, plus its state.
+    fn dense_reads(&self, b: usize) -> u64 {
+        self.weights.block_dense_bytes[b] + self.state_traffic[b]
+    }
+
+    /// The share of block `b`'s routed experts one token activates.
+    fn expert_reads(&self, b: usize) -> u64 {
+        match self.active_experts {
+            (used, count) if count > 0 => {
+                self.weights.block_expert_bytes[b] * used.min(count) / count
+            }
+            _ => 0,
+        }
+    }
+
+    /// Bytes read on the CPU per token; arguments as for [`Self::host`].
+    fn host_reads(&self, cpu_blocks: usize, light: &Range<usize>, output_on_cpu: bool) -> u64 {
+        let blocks: u64 = (0..cpu_blocks)
+            .map(|b| self.dense_reads(b) + self.expert_reads(b))
+            .sum();
+        let experts: u64 = light.clone().map(|b| self.expert_reads(b)).sum();
+        let output = if output_on_cpu {
+            self.weights.output_bytes
+        } else {
+            0
+        };
+        blocks + experts + output
     }
 
     /// Bytes a block puts on its GPU. A light block has its routed experts in RAM.
@@ -622,12 +785,74 @@ struct Placement {
     gpu_layers: u32,
     host: HostUse,
     cache_on_gpu: u64,
+    /// Bytes each generated token reads on each backend GPU, and on the CPU.
+    device_reads: Vec<u64>,
+    host_reads: u64,
 }
 
 impl Placement {
     fn fully_on_gpu(&self) -> bool {
         self.gpu_layers > 0 && self.cpu_blocks == 0 && self.light.is_empty()
     }
+
+    /// Predicted generation speed in tokens per second, or `None` if a
+    /// device that does work has no measured bandwidth.
+    ///
+    /// With llama.cpp's layer split the devices work in turn, so the time
+    /// per token is the sum over devices of bytes read ÷ bandwidth.
+    fn predicted_tps(
+        &self,
+        budget: &MemoryBudget,
+        hw: &HardwareProfile,
+        measured: &MeasuredBandwidth,
+    ) -> Option<f64> {
+        // `?` inside a closure returns from the closure, so a missing
+        // measurement turns that device's term into `None`, and `sum` over
+        // `Option`s is `None` if any term is.
+        let gpu_seconds: Option<f64> = budget
+            .devices
+            .iter()
+            .zip(&self.device_reads)
+            .filter(|&(_, &bytes)| bytes > 0)
+            .map(|(d, &bytes)| {
+                let gbps = measured.gpu(hw, d.gpu_index).filter(|&g| g > 0)?;
+                Some(bytes as f64 / (f64::from(gbps) * 1e9))
+            })
+            .sum();
+        let cpu_seconds = if self.host_reads > 0 {
+            let gbps = measured.cpu.filter(|&g| g > 0)?;
+            self.host_reads as f64 / (f64::from(gbps) * 1e9)
+        } else {
+            0.0
+        };
+        let seconds = gpu_seconds? + cpu_seconds;
+        (seconds > 0.0).then(|| 1.0 / seconds)
+    }
+}
+
+/// Bytes one generated token reads with the whole model on one device: the
+/// figure that, divided into memory bandwidth, bounds generation speed.
+pub fn bytes_per_token(meta: &ModelMetadata, weights: &WeightBreakdown) -> u64 {
+    let n = meta.block_count as usize;
+    let no_cache = vec![0; n];
+    let fp = Footprint::new(meta, weights, &no_cache, None);
+    fp.host_reads(n, &(0..0), true)
+}
+
+/// Splits per-item values among devices that hold `counts[d]` consecutive
+/// items each, in device order. That is how llama.cpp assigns layers, and
+/// [`fill`] keeps it so in both fill directions.
+fn per_device(items: &[u64], counts: &[u32]) -> Vec<u64> {
+    let mut start = 0;
+    counts
+        .iter()
+        .map(|&count| {
+            let end = start + count as usize;
+            let total = items[start..end].iter().sum();
+            start = end;
+            total
+        })
+        .collect()
 }
 
 /// Finds the placement that keeps the most work on the GPUs, or `None` if the
@@ -662,6 +887,18 @@ fn place(fp: &Footprint, meta: &ModelMetadata, budget: &MemoryBudget) -> Option<
             let Some((mut device_layers, bytes)) = fill(&items, &caps, from_back) else {
                 continue;
             };
+            let reads: Vec<u64> = (cpu_blocks..n)
+                .map(|b| {
+                    let experts = if light.contains(&b) {
+                        0
+                    } else {
+                        fp.expert_reads(b)
+                    };
+                    fp.dense_reads(b) + experts
+                })
+                .chain([fp.weights.output_bytes])
+                .collect();
+            let device_reads = per_device(&reads, &device_layers);
             let output_device = device_layers.iter().rposition(|&count| count > 0)?;
             device_layers[output_device] += meta.mtp_block_count;
             let device_bytes = bytes
@@ -681,6 +918,8 @@ fn place(fp: &Footprint, meta: &ModelMetadata, budget: &MemoryBudget) -> Option<
                 gpu_layers: (n - cpu_blocks) as u32 + meta.mtp_block_count + 1,
                 host: fp.host(cpu_blocks, &light, false, total_ram),
                 cache_on_gpu: fp.cache[cpu_blocks..].iter().sum::<u64>() + fp.output_cache,
+                host_reads: fp.host_reads(cpu_blocks, &light, false),
+                device_reads,
                 light,
                 device_layers,
                 device_bytes,
@@ -702,6 +941,8 @@ fn place(fp: &Footprint, meta: &ModelMetadata, budget: &MemoryBudget) -> Option<
         gpu_layers: 0,
         host: fp.host(n, &(0..0), true, total_ram),
         cache_on_gpu: 0,
+        device_reads: vec![0; devices.len()],
+        host_reads: fp.host_reads(n, &(0..0), true),
     };
     budget.fits(&placement).then_some(placement)
 }
@@ -793,11 +1034,20 @@ pub fn numeric_range_regex(lo: u32, hi: u32) -> String {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// A quant with its body BPW and tier.
+/// A quant with its body BPW and tier. `Copy` because it is three small
+/// fields, one of them a shared reference, so copies cost nothing.
+#[derive(Clone, Copy)]
 struct Candidate<'a> {
     variant: &'a QuantVariant,
     bpw: f64,
-    tier: QualityPriority,
+    tier: QualityTier,
+}
+
+/// A candidate that fits, with its placement and predicted speed.
+struct Fit<'a> {
+    candidate: Candidate<'a>,
+    placement: Placement,
+    tps: Option<f64>,
 }
 
 /// Picks the best-fitting quant of `model` and how to place it on `hw`.
@@ -838,40 +1088,34 @@ pub fn solve(
     let cache = block_cache_bytes(meta, context_tokens, kv);
     let mtp_cache = mtp.then(|| mtp_cache_bytes(meta, context_tokens, kv));
     let budget = memory_budget(hw, backend, prefs);
-    let tiers = candidates(model, prefs.priority)?;
+    let candidates = candidates(model, prefs.priority)?;
 
-    // A labelled block can `break` with a value: here, the first tier that
-    // has a fitting candidate.
-    let found = 'search: {
-        for tier in &tiers {
-            let fitting: Vec<(&Candidate, Placement)> = tier
-                .iter()
-                .filter_map(|c| {
-                    let fp = Footprint::new(meta, &c.variant.weights, &cache, mtp_cache);
-                    place(&fp, meta, &budget).map(|p| (c, p))
-                })
-                .collect();
-            // Max Speed: a slightly smaller quant that stays entirely in VRAM
-            // beats a larger one that spills to the CPU.
-            let pick = match tier.first().map(|c| c.tier) {
-                Some(QualityPriority::MaxSpeed) => fitting
-                    .iter()
-                    .position(|(_, p)| p.fully_on_gpu())
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            if let Some(hit) = fitting.into_iter().nth(pick) {
-                break 'search Some(hit);
-            }
-        }
-        None
+    // Every candidate that fits, in preference order. `filter_map` keeps the
+    // `Some` results, and `?` inside its closure turns "does not fit" into
+    // `None`.
+    let mut fits: Vec<Fit> = candidates
+        .iter()
+        .filter_map(|&candidate| {
+            let fp = Footprint::new(meta, &candidate.variant.weights, &cache, mtp_cache);
+            let placement = place(&fp, meta, &budget)?;
+            let tps = placement.predicted_tps(&budget, hw, &base.bandwidth);
+            Some(Fit {
+                candidate,
+                placement,
+                tps,
+            })
+        })
+        .collect();
+
+    let pick = match prefs.priority.tier() {
+        Some(_) => tier_pick(&fits, prefs.priority).map(|i| (i, None)),
+        None => auto_pick(&fits, prefs.speed_floor_tps, !budget.devices.is_empty())
+            .map(|(i, note)| (i, Some(note))),
     };
-
-    let Some((chosen, placement)) = found else {
+    let Some((index, auto_note)) = pick else {
         // `candidates()` never returns an empty list, so a smallest one exists.
-        let smallest = tiers
+        let smallest = candidates
             .iter()
-            .flatten()
             .min_by_key(|c| c.variant.weights.total_bytes)
             .expect("candidate list is never empty");
         let w = &smallest.variant.weights;
@@ -886,10 +1130,16 @@ pub fn solve(
             available_bytes: budget.total_usable(),
         });
     };
+    // `swap_remove` moves the chosen element out of the vector (no clone);
+    // the order of the rest no longer matters.
+    let Fit {
+        candidate: chosen,
+        placement: p,
+        tps: predicted_tps,
+    } = fits.swap_remove(index);
 
     let w = &chosen.variant.weights;
     let fp = Footprint::new(meta, w, &cache, mtp_cache);
-    let p = placement;
 
     let mut tensor_overrides = Vec::new();
     let vram_usable: u64 = budget.devices.iter().map(|d| d.usable_bytes).sum();
@@ -905,12 +1155,19 @@ pub fn solve(
     }
 
     // ---- notes -----------------------------------------------------------
-    if chosen.tier != prefs.priority {
+    // `if let ... && ...` (a let chain, Rust 2024) binds and tests in one go.
+    if let Some(asked) = prefs.priority.tier()
+        && asked != chosen.tier
+    {
         notes.push(format!(
-            "No {:?} quantization fits (or the repo has none); using {} ({:.2} bits per weight) from the {:?} tier.",
-            prefs.priority, chosen.variant.label, chosen.bpw, chosen.tier
+            "No {} quantization fits (or the repo has none); using {} ({:.2} bits per weight) from the {} tier.",
+            asked.label(),
+            chosen.variant.label,
+            chosen.bpw,
+            chosen.tier.label()
         ));
     }
+    notes.extend(auto_note);
     for d in budget.devices.iter().filter(|d| d.drives_display) {
         notes.push(format!(
             "Keeping {} of {} free for the desktop ({} in use when probed).",
@@ -971,6 +1228,7 @@ pub fn solve(
         quant: chosen.variant.label.clone(),
         bits_per_weight: chosen.bpw,
         tier: chosen.tier,
+        predicted_tps,
         backend,
         context_tokens,
         gpu_layers: p.gpu_layers,
@@ -999,43 +1257,41 @@ pub fn solve(
     })
 }
 
-/// Variants grouped by tier in fallback order, each group best first: highest
-/// BPW (capped at [`MAX_USEFUL_BPW`]), then the smaller file.
+/// The variants the priority allows, tier by tier in fallback order, each
+/// tier best first: highest BPW (capped at [`MAX_USEFUL_BPW`]), then the
+/// smaller file. Tiers are bands of BPW, so for Auto (all three tiers) the
+/// whole list runs from heaviest to lightest.
 fn candidates(
     model: &ModelCandidate,
     priority: QualityPriority,
-) -> Result<Vec<Vec<Candidate<'_>>>, SolverError> {
-    let tiers: Vec<Vec<Candidate>> = priority
-        .fallback_chain()
+) -> Result<Vec<Candidate<'_>>, SolverError> {
+    let mut all: Vec<Candidate> = model
+        .variants
         .iter()
-        .map(|&tier| {
-            let mut in_tier: Vec<Candidate> = model
-                .variants
-                .iter()
-                .map(|variant| {
-                    let bpw = variant.weights.block_bits_per_weight();
-                    Candidate {
-                        variant,
-                        bpw,
-                        tier: QualityPriority::for_bits_per_weight(bpw),
-                    }
-                })
-                .filter(|c| c.tier == tier)
-                .collect();
-            in_tier.sort_by(|a, b| {
-                let score = |c: &Candidate| c.bpw.min(MAX_USEFUL_BPW);
-                score(b).total_cmp(&score(a)).then(
-                    a.variant
-                        .weights
-                        .total_bytes
-                        .cmp(&b.variant.weights.total_bytes),
-                )
-            });
-            in_tier
+        .map(|variant| {
+            let bpw = variant.weights.block_bits_per_weight();
+            Candidate {
+                variant,
+                bpw,
+                tier: QualityTier::for_bits_per_weight(bpw),
+            }
         })
         .collect();
+    all.sort_by(|a, b| {
+        let score = |c: &Candidate| c.bpw.min(MAX_USEFUL_BPW);
+        score(b).total_cmp(&score(a)).then(
+            a.variant
+                .weights
+                .total_bytes
+                .cmp(&b.variant.weights.total_bytes),
+        )
+    });
+    // Sorting by BPW already orders the tiers heaviest first, which is the
+    // fallback order; keep only the allowed ones.
+    let allowed = priority.tiers();
+    all.retain(|c| allowed.contains(&c.tier));
 
-    if tiers.iter().all(Vec::is_empty) {
+    if all.is_empty() {
         let available = model
             .variants
             .iter()
@@ -1047,7 +1303,139 @@ fn candidates(
             available,
         });
     }
-    Ok(tiers)
+    Ok(all)
+}
+
+/// A fixed tier: the best fitting quant of the first tier in the fallback
+/// chain that has one. In Max Speed, a quant that stays entirely in VRAM
+/// beats a heavier one that spills to the CPU.
+fn tier_pick(fits: &[Fit], priority: QualityPriority) -> Option<usize> {
+    priority.tiers().iter().find_map(|&tier| {
+        // A closure returning an iterator, so the same filter can be walked
+        // twice. `move` copies `tier` into the iterator it returns.
+        let in_tier = || {
+            fits.iter()
+                .enumerate()
+                .filter(move |(_, f)| f.candidate.tier == tier)
+        };
+        let first = in_tier().next()?.0;
+        Some(match tier {
+            QualityTier::MaxSpeed => in_tier()
+                .find(|(_, f)| f.placement.fully_on_gpu())
+                .map_or(first, |(i, _)| i),
+            _ => first,
+        })
+    })
+}
+
+/// Auto: the heaviest quant from [`AUTO_MIN_BPW`] up to [`AUTO_MAX_BPW`]
+/// that sits entirely in GPU memory and is predicted to reach `floor`
+/// tokens per second. If there is none, relax one condition at a time:
+/// allow spilling into system RAM; then take the fastest quant in the
+/// range; then take whatever fits outside it. Returns the chosen index into
+/// `fits` (ordered heaviest first) and a note explaining the choice.
+fn auto_pick(fits: &[Fit], floor: u32, has_gpu: bool) -> Option<(usize, String)> {
+    let in_range = |f: &Fit| (AUTO_MIN_BPW..=AUTO_MAX_BPW).contains(&f.candidate.bpw);
+    // Without measurements the speed is unknown and the floor is not applied.
+    let fast = |f: &Fit| f.tps.is_none_or(|t| t >= f64::from(floor));
+    let on_gpu = |f: &Fit| !has_gpu || f.placement.fully_on_gpu();
+    let describe = |f: &Fit| {
+        let speed = f
+            .tps
+            .map(|t| format!(", about {t:.0} tok/s predicted"))
+            .unwrap_or_default();
+        format!(
+            "{} ({:.2} bits per weight{speed})",
+            f.candidate.variant.label, f.candidate.bpw
+        )
+    };
+
+    let best = fits
+        .iter()
+        .position(|f| in_range(f) && on_gpu(f) && fast(f));
+    let (index, mut note) = if let Some(i) = best {
+        let place = if has_gpu { "GPU memory" } else { "memory" };
+        let speed = if fits[i].tps.is_some() {
+            format!(" and reaches {floor} tok/s")
+        } else {
+            String::new()
+        };
+        (
+            i,
+            format!(
+                "Auto chose {}: the heaviest quant up to the Q6 class that fits in {place}{speed}.",
+                describe(&fits[i])
+            ),
+        )
+    } else if let Some(i) = fits.iter().position(|f| in_range(f) && fast(f)) {
+        (
+            i,
+            format!(
+                "No quant from 4 bits up to the Q6 class both fits entirely in GPU memory and reaches {floor} tok/s, so Auto chose {}, which runs partly from system RAM.",
+                describe(&fits[i])
+            ),
+        )
+    } else if let Some((i, _)) = fits
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| in_range(f))
+        // `max_by` keeps the last of equal elements; comparing indices in
+        // reverse makes that the earlier (heavier) quant.
+        .max_by(|(i, a), (j, b)| {
+            let tps = |f: &Fit| f.tps.unwrap_or(0.0);
+            tps(a).total_cmp(&tps(b)).then(j.cmp(i))
+        })
+    {
+        (
+            i,
+            format!(
+                "No quant from 4 bits up to the Q6 class is predicted to reach {floor} tok/s here, so Auto chose the fastest: {}.",
+                describe(&fits[i])
+            ),
+        )
+    } else {
+        let i = fits
+            .iter()
+            .position(|f| f.candidate.bpw >= AUTO_MIN_BPW)
+            .or_else(|| fits.iter().position(on_gpu))
+            .or((!fits.is_empty()).then_some(0))?;
+        (
+            i,
+            format!(
+                "No quant from 4 bits up to the Q6 class fits (or the repo has none), so Auto chose {}.",
+                describe(&fits[i])
+            ),
+        )
+    };
+
+    // Name the next heavier quant that also fits, and why it lost. Quants
+    // above Q8_0 rank equal, so among those take the first: the smaller file.
+    let score = |f: &Fit| f.candidate.bpw.min(MAX_USEFUL_BPW);
+    let next_heavier = fits[..index].last().and_then(|last| {
+        fits[..index]
+            .iter()
+            .find(|f| score(f).total_cmp(&score(last)).is_eq())
+    });
+    if let Some(heavier) = next_heavier {
+        let why = if heavier.candidate.bpw > AUTO_MAX_BPW {
+            "it is above the Q6 class, where quality gains are small".to_owned()
+        } else if !on_gpu(heavier) {
+            "it would spill into system RAM".to_owned()
+        } else {
+            format!("it falls short of {floor} tok/s")
+        };
+        note.push_str(&format!(
+            " {} also fits, but {why}; use `--quant {}` to choose it.",
+            describe(heavier),
+            heavier.candidate.variant.label
+        ));
+    }
+    if fits[index].tps.is_none() {
+        note.push_str(
+            " Speed was not checked because there are no benchmark results yet (run `llama-tuner bench`).",
+        );
+    }
+    Some((index, note))
 }
 
 fn choose_threads(hw: &HardwareProfile, base: &BaseFlags, windows_arm64: bool) -> u32 {
@@ -1130,6 +1518,7 @@ mod tests {
         gpu.unified_memory = true;
         gpu.gpu_cores = Some(38);
         gpu.drives_display = true;
+        gpu.backend_device = Some("MTL0".into());
         profile(
             Os::Macos,
             Arch::Aarch64,
@@ -1144,9 +1533,11 @@ mod tests {
     fn profile_b() -> HardwareProfile {
         let mut compute = GpuInfo::new("NVIDIA GeForce RTX 3090 Ti", GpuVendor::Nvidia, 24 * GIB);
         compute.vram_free_bytes = Some(23 * GIB + 512 * MIB);
+        compute.backend_device = Some("CUDA0".into());
         let mut display = GpuInfo::new("NVIDIA GeForce RTX 5060 Ti", GpuVendor::Nvidia, 16 * GIB);
         display.drives_display = true;
         display.vram_free_bytes = Some(13 * GIB + 512 * MIB);
+        display.backend_device = Some("CUDA1".into());
         profile(
             Os::Windows,
             Arch::X86_64,
@@ -1408,6 +1799,39 @@ mod tests {
         solve(hw, model, prefs, &BaseFlags::default()).unwrap()
     }
 
+    /// Benchmark flags carrying measured bandwidth.
+    fn measured(gpus: &[(&str, u32)], cpu: Option<u32>) -> BaseFlags {
+        BaseFlags {
+            bandwidth: MeasuredBandwidth {
+                gpus: gpus.iter().map(|&(d, g)| (d.to_owned(), g)).collect(),
+                cpu,
+            },
+            ..BaseFlags::default()
+        }
+    }
+
+    /// What the benchmark measured on the M2 Max behind Profile A, once
+    /// speeds had settled (see `bench::BANDWIDTH_TEST_SECONDS`).
+    fn m2_max_measured() -> BaseFlags {
+        measured(&[("MTL0", 143)], Some(66))
+    }
+
+    /// Plausible settled figures for Profile B: the probe's -dev runs scaled
+    /// from the cards' 1008 and 448 GB/s, and dual-channel DDR5.
+    fn profile_b_measured() -> BaseFlags {
+        measured(&[("CUDA0", 800), ("CUDA1", 355)], Some(60))
+    }
+
+    fn auto_coding() -> Preferences {
+        Preferences {
+            priority: QualityPriority::Auto,
+            context_tokens: 65_536,
+            mtp: true,
+            speed_floor_tps: CODING_SPEED_FLOOR_TPS,
+            ..Preferences::default()
+        }
+    }
+
     /// Every plan must respect every budget it was given.
     fn assert_within_budget(plan: &LaunchPlan) {
         for d in &plan.memory.devices {
@@ -1473,8 +1897,8 @@ mod tests {
 
     #[test]
     fn tiers_follow_bits_per_weight() {
-        use QualityPriority::*;
-        let tier = QualityPriority::for_bits_per_weight;
+        use QualityTier::*;
+        let tier = QualityTier::for_bits_per_weight;
         assert_eq!(tier(8.5), MaxQuality); // Q8_0
         assert_eq!(tier(6.56), MaxQuality); // Q6_K
         assert_eq!(tier(5.7), MaxQuality); // Q5_K_M
@@ -1771,7 +2195,7 @@ mod tests {
         let plan = solve_default(&profile_c(), &qwen4(), &prefs);
         // Every Max Quality quant needs more than the 24 GiB budget.
         assert_eq!(plan.quant, "UD-Q4_K_M");
-        assert_eq!(plan.tier, QualityPriority::Balanced);
+        assert_eq!(plan.tier, QualityTier::Balanced);
         assert!(
             plan.notes
                 .iter()
@@ -1856,6 +2280,206 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SolverError::InvalidModel(_)), "{err}");
+    }
+
+    // ---- speed predictions and Auto -------------------------------------
+
+    #[test]
+    fn bytes_per_token_counts_active_experts_state_and_output() {
+        let meta = qwen4_metadata();
+        let w = qwen4_measured_weights();
+        let dense: u64 = w.block_dense_bytes.iter().sum();
+        // 8 of 256 experts per block.
+        let experts = 40 * 660_602_880 * 8 / 256;
+        // 30 recurrent blocks, each reading and writing 548,864 f32 values.
+        let state = 30 * 2 * 548_864 * 4;
+        assert_eq!(
+            bytes_per_token(&meta, &w),
+            dense + experts + state + w.output_bytes
+        );
+        // `llama-tuner inspect` prints this for the real file: 3.52 GB.
+        assert_eq!(bytes_per_token(&meta, &w) / 10_000_000, 351);
+    }
+
+    #[test]
+    fn token_reads_are_split_between_devices_without_loss() {
+        // Q8_0 does not fit Profile B's VRAM, so some experts run from RAM;
+        // every byte a token reads must still be counted exactly once.
+        let model = qwen4();
+        let meta = &model.metadata;
+        let hw = profile_b();
+        let budget = memory_budget(&hw, hw.backend, &prefs_b());
+        let cache = block_cache_bytes(meta, 65_536, KvCacheType::F16);
+        let w = &model.variants[0].weights;
+        let fp = Footprint::new(meta, w, &cache, None);
+        let p = place(&fp, meta, &budget).unwrap();
+        assert!(!p.light.is_empty(), "the fixture should spill experts");
+        assert!(p.host_reads > 0);
+        assert_eq!(
+            p.device_reads.iter().sum::<u64>() + p.host_reads,
+            bytes_per_token(meta, w)
+        );
+    }
+
+    #[test]
+    fn speed_prediction_is_anchored_to_a_measured_model() {
+        // Measured back to back on the M2 Max behind Profile A (llama.cpp
+        // b12977, -fa on, 128-token repetitions, median of the second half
+        // of each run's time): the probe reached 143 GB/s, then Qwen4
+        // UD-Q6_K_XL generated 40.6 tok/s. Settled speeds move by about
+        // ±10% with how warm the machine already is, so the pair must be
+        // measured together.
+        let prefs = with(QualityPriority::MaxQuality, 65_536, Preferences::default());
+        let model = qwen4_with(&[("UD-Q6_K_XL", 6.688)]);
+        let plan = solve(&profile_a(), &model, &prefs, &m2_max_measured()).unwrap();
+        let tps = plan.predicted_tps.unwrap();
+        assert!((tps - 143e9 / 3.518e9).abs() < 0.2, "{tps}");
+        assert!((tps / 40.6 - 1.0).abs() < 0.05, "{tps}");
+    }
+
+    #[test]
+    fn no_prediction_without_measurements() {
+        let plan = solve_default(&profile_a(), &qwen4(), &auto_coding());
+        assert_eq!(plan.predicted_tps, None);
+    }
+
+    #[test]
+    fn profile_a_auto_picks_the_q6_class_not_q8() {
+        let plan = solve(&profile_a(), &qwen4(), &auto_coding(), &m2_max_measured()).unwrap();
+        assert_eq!(plan.quant, "UD-Q6_K_XL");
+        assert_eq!(plan.gpu_layers, 42, "everything on the GPU");
+        assert!(plan.predicted_tps.unwrap() >= f64::from(CODING_SPEED_FLOOR_TPS));
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Auto chose"))
+            .unwrap();
+        // Q8_0 fits too; the note says why it lost and how to get it.
+        assert!(
+            note.contains("Q8_0") && note.contains("above the Q6 class"),
+            "{note}"
+        );
+        assert!(note.contains("--quant Q8_0"), "{note}");
+        assert_within_budget(&plan);
+    }
+
+    #[test]
+    fn auto_steps_down_to_reach_the_speed_floor() {
+        // The same Mac at a third less bandwidth: UD-Q6_K_XL drops below
+        // 30 tok/s, so Auto takes the heaviest quant that still reaches it.
+        let base = measured(&[("MTL0", 100)], Some(66));
+        let plan = solve(&profile_a(), &qwen4(), &auto_coding(), &base).unwrap();
+        let tps = plan.predicted_tps.unwrap();
+        assert!(tps >= 30.0, "{tps}");
+        assert!(plan.bits_per_weight < 6.688);
+        assert!(plan.bits_per_weight >= AUTO_MIN_BPW);
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Auto chose"))
+            .unwrap();
+        assert!(note.contains("falls short of 30 tok/s"), "{note}");
+        // Chat aims lower, so the heavier quant is fine there.
+        let chat = Preferences {
+            speed_floor_tps: CHAT_SPEED_FLOOR_TPS,
+            ..auto_coding()
+        };
+        let plan = solve(&profile_a(), &qwen4(), &chat, &base).unwrap();
+        assert_eq!(plan.quant, "UD-Q6_K_XL");
+    }
+
+    #[test]
+    fn auto_without_a_benchmark_checks_fit_only() {
+        let plan = solve_default(&profile_a(), &qwen4(), &auto_coding());
+        assert_eq!(plan.quant, "UD-Q6_K_XL");
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("Speed was not checked"))
+        );
+    }
+
+    #[test]
+    fn profile_b_auto_stays_entirely_in_vram() {
+        let prefs = Preferences {
+            display_vram_reserve_override: Some(8 * GIB),
+            ..auto_coding()
+        };
+        let plan = solve(&profile_b(), &qwen4(), &prefs, &profile_b_measured()).unwrap();
+        assert!(plan.bits_per_weight <= AUTO_MAX_BPW);
+        assert!(
+            !plan.tensor_overrides.iter().any(|o| o.contains("exps")),
+            "no experts in RAM: {:?}",
+            plan.tensor_overrides
+        );
+        assert_eq!(plan.gpu_layers, 42);
+        // The heavier quants would spill experts into system RAM.
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Auto chose"))
+            .unwrap();
+        assert!(note.contains("would spill into system RAM"), "{note}");
+        assert!(plan.predicted_tps.unwrap() >= 30.0);
+        assert_within_budget(&plan);
+    }
+
+    #[test]
+    fn profile_c_auto_takes_the_fastest_four_bit_quant_when_nothing_is_fast_enough() {
+        // CPU only, about 60 GB/s: no Qwen4 quant reaches 30 tok/s.
+        let base = measured(&[], Some(60));
+        let plan = solve(&profile_c(), &qwen4(), &auto_coding(), &base).unwrap();
+        assert!(
+            plan.bits_per_weight >= AUTO_MIN_BPW,
+            "never below 4 bits while one fits"
+        );
+        assert_eq!(
+            plan.quant, "UD-Q3_K_XL",
+            "the lightest at 4+ bits is fastest"
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("so Auto chose the fastest"))
+        );
+        // With chat's 15 tok/s aim, the heaviest quant that fits will do.
+        let chat = Preferences {
+            speed_floor_tps: CHAT_SPEED_FLOOR_TPS,
+            ..auto_coding()
+        };
+        // (At 64K of context UD-Q4_K_M needs a little more than the 24 GiB
+        // budget, so UD-IQ4_XS is the heaviest that fits.)
+        let plan = solve(&profile_c(), &qwen4(), &chat, &base).unwrap();
+        assert_eq!(plan.quant, "UD-IQ4_XS");
+        assert!(plan.predicted_tps.unwrap() >= 15.0);
+    }
+
+    #[test]
+    fn auto_names_the_smaller_of_equal_heavier_quants() {
+        // The real repo has both Q8_0 (8.52 bits) and UD-Q8_K_XL (8.87, a
+        // larger file). Quality is capped at Q8_0's level, so the note
+        // should offer Q8_0.
+        let model = qwen4_with(&[("UD-Q8_K_XL", 8.87), ("Q8_0", 8.52), ("UD-Q6_K_XL", 6.688)]);
+        let plan = solve(&profile_a(), &model, &auto_coding(), &m2_max_measured()).unwrap();
+        assert_eq!(plan.quant, "UD-Q6_K_XL");
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Auto chose"))
+            .unwrap();
+        assert!(note.contains("--quant Q8_0"), "{note}");
+    }
+
+    #[test]
+    fn auto_accepts_a_lone_quant_outside_its_range() {
+        let model = qwen4_with(&[("Q8_0", 8.52)]);
+        let plan = solve(&profile_a(), &model, &auto_coding(), &m2_max_measured()).unwrap();
+        assert_eq!(plan.quant, "Q8_0");
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("or the repo has none"))
+        );
     }
 
     /// Checks the Qwen4 fixture against the real file when

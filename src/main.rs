@@ -137,6 +137,8 @@ struct Knobs {
 // in `--help`; these mirror the library enums.
 #[derive(Clone, Copy, ValueEnum)]
 enum PriorityArg {
+    /// Best quality that fits in GPU memory and stays fast (the default).
+    Auto,
     MaxQuality,
     Balanced,
     MaxSpeed,
@@ -344,6 +346,10 @@ fn inspect(
     println!(
         "  Quant         {label}, {:.2} bits per weight in the blocks",
         w.block_bits_per_weight()
+    );
+    println!(
+        "  Per token     generating reads {:.2} GB, so speed is at most memory bandwidth ÷ that",
+        solver::bytes_per_token(&meta, &w) as f64 / 1e9
     );
     let mut contexts: Vec<u32> = [32_768, 131_072, 262_144]
         .iter()
@@ -563,8 +569,9 @@ impl Session {
                 "Using saved benchmark results: {}",
                 describe_scored(&saved.chosen)
             );
-            bench::apply_bandwidth(&mut self.hw, &saved.device_bandwidth);
-            return Ok(saved.chosen.config.into());
+            print_bandwidth(&saved.bandwidth);
+            bench::apply_bandwidth(&mut self.hw, &saved.bandwidth.gpus);
+            return Ok(saved.base_flags());
         }
         let probe = match bench::cached_probe(&self.cache) {
             Some(path) => path,
@@ -595,10 +602,34 @@ impl Session {
         }
         let scored = bench::score(&runs);
         let chosen = bench::choose(&scored).context("the benchmark produced no usable results")?;
-        let device_bandwidth = match bench::device_args(&self.hw, &probe, 3) {
-            Some(args) => bench::device_bandwidth(&bench::run(&exe, &args, "Measuring each GPU")?),
-            None => Vec::new(),
-        };
+        // Memory speed, measured over about 20 s per processor. The number
+        // of repetitions comes from a measured speed: the sweep's for the
+        // processor it ran on, and a short timing run for the CPU otherwise.
+        let mut bandwidth_runs = Vec::new();
+        for on in bench::processors(&self.hw) {
+            let tps = if on == bench::sweep_processor(&self.hw) {
+                chosen.tg_ts
+            } else {
+                bench::run(
+                    &exe,
+                    &bench::cpu_timing_args(&probe, &chosen.config),
+                    "Timing the CPU",
+                )?
+                .first()
+                .map_or(0.0, |r| r.avg_ts)
+            };
+            let reps = bench::repetitions_for(tps);
+            let label = match on {
+                bench::Processor::Gpu => "Measuring GPU memory speed (about 30 s per GPU)",
+                bench::Processor::Cpu => "Measuring CPU memory speed (about 30 s)",
+            };
+            bandwidth_runs.extend(bench::run(
+                &exe,
+                &bench::bandwidth_args(&self.hw, &probe, &chosen.config, on, reps),
+                label,
+            )?);
+        }
+        let bandwidth = bench::measured_bandwidth(&self.hw, &bandwidth_runs);
 
         println!(
             "Benchmark (probe model, {} prompt + {} generated tokens):",
@@ -608,19 +639,29 @@ impl Session {
             let mark = if s.config == chosen.config { "*" } else { " " };
             println!("  {mark} {}", describe_scored(s));
         }
-        for (device, gbps) in &device_bandwidth {
-            println!("    {device}: about {gbps} GB/s measured");
-        }
-        let result = bench::BenchResult {
-            build: install.tag.clone(),
-            hardware_key: bench::hardware_key(&self.hw),
-            scored,
-            chosen,
-            device_bandwidth,
-        };
-        bench::apply_bandwidth(&mut self.hw, &result.device_bandwidth);
+        print_bandwidth(&bandwidth);
+        let result =
+            bench::BenchResult::new(install.tag.clone(), &self.hw, scored, chosen, bandwidth);
+        bench::apply_bandwidth(&mut self.hw, &result.bandwidth.gpus);
         bench::save_result(&self.root, &result)?;
-        Ok(chosen.config.into())
+        Ok(result.base_flags())
+    }
+}
+
+fn print_bandwidth(b: &solver::MeasuredBandwidth) {
+    let mut parts: Vec<String> = b
+        .gpus
+        .iter()
+        .map(|(device, gbps)| format!("{device} {gbps} GB/s"))
+        .collect();
+    if let Some(cpu) = b.cpu {
+        parts.push(format!("CPU {cpu} GB/s"));
+    }
+    if !parts.is_empty() {
+        println!(
+            "Memory speed during sustained generation: {}",
+            parts.join(", ")
+        );
     }
 }
 
@@ -860,12 +901,17 @@ struct Choices {
 fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Choices> {
     let ask = session.interactive;
     let priority = match knobs.priority {
+        Some(PriorityArg::Auto) => QualityPriority::Auto,
         Some(PriorityArg::MaxQuality) => QualityPriority::MaxQuality,
         Some(PriorityArg::Balanced) => QualityPriority::Balanced,
         Some(PriorityArg::MaxSpeed) => QualityPriority::MaxSpeed,
         None if ask && target.candidate.variants.len() > 1 => select(
             "Quality or speed:",
             &[
+                (
+                    "Auto (recommended): best quality that fits in GPU memory and stays fast",
+                    QualityPriority::Auto,
+                ),
                 (
                     "Max Quality (5.25+ bits per weight: Q5–Q8)",
                     QualityPriority::MaxQuality,
@@ -879,14 +925,11 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
                     QualityPriority::MaxSpeed,
                 ),
             ],
-            1,
+            0,
         )?,
-        // One quant (`--quant`, or a local file): the choice is already
-        // made, so take its tier rather than reject it for being in another.
-        None if target.candidate.variants.len() == 1 => QualityPriority::for_bits_per_weight(
-            target.candidate.variants[0].weights.block_bits_per_weight(),
-        ),
-        None => QualityPriority::Balanced,
+        // Auto accepts any single quant (`--quant`, or a local file) that
+        // fits, whatever its tier.
+        None => QualityPriority::Auto,
     };
     let has_mmproj = target
         .hub
@@ -968,6 +1011,11 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
             context_tokens,
             display_vram_reserve_override: knobs.display_reserve.map(|g| g * GIB),
             mtp: workload == Workload::CodingAgents,
+            speed_floor_tps: if workload == Workload::CodingAgents {
+                solver::CODING_SPEED_FLOOR_TPS
+            } else {
+                solver::CHAT_SPEED_FLOOR_TPS
+            },
         },
         workload,
     })
@@ -1039,9 +1087,16 @@ fn print_plan(plan: &LaunchPlan, target: &Target) {
         .map(|q| format!(", {} file", fmt_gib(q.bytes())))
         .unwrap_or_default();
     println!(
-        "\nPlan: {} ({:.2} bits per weight, {:?} tier{download})",
-        plan.quant, plan.bits_per_weight, plan.tier
+        "\nPlan: {} ({:.2} bits per weight, {} tier{download})",
+        plan.quant,
+        plan.bits_per_weight,
+        plan.tier.label()
     );
+    if let Some(tps) = plan.predicted_tps {
+        println!(
+            "  Speed        about {tps:.0} tok/s predicted for sustained generation early in a conversation (before MTP drafting)"
+        );
+    }
     println!(
         "  Context      {} tokens; cache {} ({} on GPUs)",
         plan.context_tokens,
@@ -1247,6 +1302,11 @@ fn tune(
         );
         if let Some((drafted, accepted)) = r.draft {
             println!("  MTP drafts accepted: {accepted} of {drafted}");
+        }
+        if let Some(tps) = plan.predicted_tps {
+            println!(
+                "  The plan predicted about {tps:.0} tok/s sustained. A 128-token check runs in the first few seconds, which on some machines (an M2 Max for one) are faster than what follows."
+            );
         }
     }
 

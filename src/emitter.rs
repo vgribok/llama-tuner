@@ -331,14 +331,15 @@ API key: any text, unless you set LLAMA_API_KEY for the server (then use that va
 #[cfg(test)]
 pub(crate) mod tests_support {
     use crate::hardware::Backend;
-    use crate::solver::{KvCacheType, LaunchPlan, MemoryEstimate, QualityPriority};
+    use crate::solver::{KvCacheType, LaunchPlan, MemoryEstimate, QualityTier};
 
     pub fn plan() -> LaunchPlan {
         LaunchPlan {
             quant: "UD-Q4_K_M".into(),
             bits_per_weight: 5.21,
-            tier: QualityPriority::Balanced,
+            tier: QualityTier::Balanced,
             backend: Backend::Cuda,
+            predicted_tps: Some(41.0),
             context_tokens: 65_536,
             gpu_layers: 42,
             tensor_split: Some(vec![23, 19]),

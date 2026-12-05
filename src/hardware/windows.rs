@@ -100,13 +100,20 @@ fn local_memory_budget(adapter: &IDXGIAdapter1) -> Option<u64> {
 }
 
 fn nvidia_smi() -> Result<Vec<GpuInfo>> {
-    let out = Command::new(nvidia_smi_path())
-        .args([
-            "--query-gpu=index,name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .context("running nvidia-smi")?;
+    // `compute_cap` needs driver 510 or newer; older drivers reject the
+    // whole query, so retry without the extra fields.
+    const FULL: &str = "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap";
+    const BASIC: &str = "--query-gpu=index,name,memory.total,memory.free";
+    let run = |query: &str| {
+        Command::new(nvidia_smi_path())
+            .args([query, "--format=csv,noheader,nounits"])
+            .output()
+            .context("running nvidia-smi")
+    };
+    let mut out = run(FULL)?;
+    if !out.status.success() {
+        out = run(BASIC)?;
+    }
     if !out.status.success() {
         bail!("nvidia-smi exited with {}", out.status);
     }

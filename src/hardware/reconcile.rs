@@ -57,11 +57,15 @@ fn parse_device_line(line: &str) -> Option<BackendDevice> {
 /// Metal working-set limit.
 ///
 /// Devices with no OS match are added as new entries. OS GPUs that llama.cpp
-/// does not list are dropped, since llama.cpp cannot use them.
+/// does not list are dropped, since llama.cpp cannot use them. Devices with
+/// no memory of their own, such as `BLAS: Accelerate (0 MiB, 0 MiB free)`
+/// on macOS, are accelerators that hold no layers and are not counted in
+/// `--tensor-split`, so they are skipped.
 pub fn reconcile(os_gpus: &[GpuInfo], devices: &[BackendDevice]) -> Vec<GpuInfo> {
     let mut taken = vec![false; os_gpus.len()];
     devices
         .iter()
+        .filter(|dev| dev.total_bytes > 0)
         .map(|dev| {
             let best = os_gpus
                 .iter()
@@ -121,6 +125,27 @@ fn device_vendor(dev: &BackendDevice) -> GpuVendor {
 mod tests {
     use super::*;
     use crate::hardware::GIB;
+
+    /// `llama-bench --list-devices` on an M2 Max, build b12977.
+    const APPLE: &str = "\
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 83494.17 MB
+Available devices:
+  MTL0: Apple M2 Max (79626 MiB, 79625 MiB free)
+  BLAS: Accelerate (0 MiB, 0 MiB free)
+";
+
+    #[test]
+    fn skips_accelerators_without_memory() {
+        let mut gpu = GpuInfo::new("Apple M2 Max", GpuVendor::Apple, 72 * GIB);
+        gpu.unified_memory = true;
+        let devices = parse_list_devices(APPLE);
+        assert_eq!(devices.len(), 2, "the parser keeps every line");
+        let gpus = reconcile(&[gpu], &devices);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].backend_device.as_deref(), Some("MTL0"));
+        assert_eq!(gpus[0].vram_total_bytes, 79626 * MIB);
+        assert!(gpus[0].unified_memory, "OS-side facts survive");
+    }
 
     const DUAL_CUDA: &str = "\
 ggml_cuda_init: found 2 CUDA devices:

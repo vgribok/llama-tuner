@@ -1,12 +1,26 @@
-//! CLI entry point.
+//! CLI entry point: the interactive flow and the final output.
 //!
-//! `detect` and `inspect` are wired up so far. The full interactive flow (pick
-//! a model, download llama.cpp, benchmark, solve, write the launcher) arrives
-//! as the remaining modules are implemented.
+//! `tune` runs the whole pipeline: detect the hardware, install llama.cpp,
+//! benchmark, pick and place a quant, download it, check the plan with
+//! llama.cpp, and write the launcher. The other commands run single steps.
+//! Every interactive choice also has a flag, so `tune --yes` needs no input.
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-use llama_tuner::hardware;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use llama_tuner::emitter::{self, LaunchSpec, Shell, Workload};
+use llama_tuner::gguf::reader::{GgufModel, read_model};
+use llama_tuner::gguf::{ModelMetadata, WeightBreakdown};
+use llama_tuner::hardware::{self, GIB, HardwareProfile, fmt_gib};
+use llama_tuner::solver::{
+    self, BaseFlags, Headroom, LaunchPlan, ModelCandidate, Preferences, QualityPriority,
+    QuantVariant,
+};
+use llama_tuner::{bench, download, github, hf, paths, validate};
+use reqwest::blocking::Client;
 
 #[derive(Parser)]
 #[command(
@@ -28,11 +42,130 @@ enum Command {
     },
     /// Show what llama-tuner reads from a GGUF model (any shard of a split model).
     Inspect {
-        path: std::path::PathBuf,
+        /// A local GGUF file.
+        #[arg(required_unless_present = "hf")]
+        path: Option<PathBuf>,
+        /// A Hugging Face repository (ORG/NAME): lists its quants and reads
+        /// one quant's header over HTTP without downloading the model.
+        #[arg(long, conflicts_with = "path")]
+        hf: Option<String>,
+        /// The quant to read from `--hf`, e.g. `Q4_K_M` (default: Q4_K_M or the middle one).
+        #[arg(long, requires = "hf")]
+        quant: Option<String>,
         /// Dump every metadata key and a tensor-type summary.
         #[arg(long)]
         raw: bool,
     },
+    /// Install the official llama.cpp build for this machine and list its devices.
+    Bootstrap(BuildArgs),
+    /// Benchmark this machine with the small probe model (downloads it once, 1.5 GB).
+    Bench {
+        #[command(flatten)]
+        build: BuildArgs,
+        /// Run again even if results for this build and hardware are saved.
+        #[arg(long)]
+        rerun: bool,
+    },
+    /// Plan a launch without downloading the model (reads its headers only).
+    Plan {
+        /// A Hugging Face repository (ORG/NAME) or a local .gguf file.
+        model: String,
+        #[command(flatten)]
+        knobs: Knobs,
+    },
+    /// Choose a model, then plan, download, check and write the launcher.
+    Tune {
+        /// A Hugging Face repository (ORG/NAME) or a local .gguf file.
+        /// Asked interactively if omitted.
+        model: Option<String>,
+        #[command(flatten)]
+        knobs: Knobs,
+        #[command(flatten)]
+        build: BuildArgs,
+        /// Accept defaults for anything not given and do not ask before downloading.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Folder for the launcher script (default: the current folder).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Skip the 128-token live check (llama.cpp's memory check still runs).
+        #[arg(long)]
+        skip_live_check: bool,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+struct BuildArgs {
+    /// llama.cpp build: a tag such as b12977, or `newest` (default: the latest stable release).
+    #[arg(long, value_name = "TAG")]
+    build: Option<String>,
+}
+
+impl BuildArgs {
+    fn channel(&self) -> github::Channel {
+        match self.build.as_deref() {
+            None | Some("stable") => github::Channel::Stable,
+            Some("newest") => github::Channel::Newest,
+            Some(tag) => github::Channel::Build(tag.to_owned()),
+        }
+    }
+}
+
+#[derive(Args, Clone, Default)]
+struct Knobs {
+    /// Quality versus speed.
+    #[arg(long, value_enum)]
+    priority: Option<PriorityArg>,
+    /// How much memory to leave for everything else.
+    #[arg(long, value_enum)]
+    headroom: Option<HeadroomArg>,
+    /// Context window in tokens: 32K, 64K, 128K, 256K or 512K (or a number).
+    #[arg(long, value_parser = parse_context)]
+    context: Option<u32>,
+    /// What the server is for.
+    #[arg(long, value_enum)]
+    workload: Option<WorkloadArg>,
+    /// VRAM in GiB to keep free on a GPU that drives a display (replaces the headroom preset).
+    #[arg(long, value_name = "GiB")]
+    display_reserve: Option<u64>,
+    /// Use this quant instead of choosing one, e.g. UD-Q4_K_XL.
+    #[arg(long)]
+    quant: Option<String>,
+}
+
+// `ValueEnum` lets clap parse `--priority max-quality` and list the choices
+// in `--help`; these mirror the library enums.
+#[derive(Clone, Copy, ValueEnum)]
+enum PriorityArg {
+    MaxQuality,
+    Balanced,
+    MaxSpeed,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HeadroomArg {
+    Aggressive,
+    Balanced,
+    Light,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WorkloadArg {
+    Coding,
+    Chat,
+    Vision,
+}
+
+fn parse_context(text: &str) -> Result<u32, String> {
+    let t = text.trim().to_ascii_uppercase();
+    let value = match t.strip_suffix('K') {
+        Some(k) => k.parse::<u32>().map(|k| k * 1024),
+        None => t.parse::<u32>(),
+    };
+    value
+        .ok()
+        .filter(|&v| (1024..=1 << 20).contains(&v))
+        .ok_or_else(|| format!("{text:?} is not a context size such as 32K or 131072"))
 }
 
 // Returning `Result` from `main` means any error propagated with `?` is
@@ -47,17 +180,91 @@ fn main() -> Result<()> {
                 print!("{profile}");
             }
         }
-        Command::Inspect { path, raw } => inspect(&path, raw)?,
+        Command::Inspect {
+            path,
+            hf,
+            quant,
+            raw,
+        } => match (path, hf) {
+            (Some(path), _) => {
+                let model = read_model(&path)?;
+                inspect(&model, &path, raw)?;
+            }
+            (None, Some(repo)) => inspect_remote(&repo, quant.as_deref(), raw)?,
+            (None, None) => unreachable!("clap requires one of them"),
+        },
+        Command::Bootstrap(build) => {
+            let mut session = Session::new(false)?;
+            session.bootstrap(&build)?;
+            print!("{}", session.hw);
+        }
+        Command::Bench { build, rerun } => {
+            // Asking for a benchmark is consent to fetch the probe it needs.
+            let mut session = Session::new(true)?;
+            session.bootstrap(&build)?;
+            let flags = session.benchmark(rerun, true)?;
+            println!("Base flags: {}", describe_flags(&flags));
+        }
+        Command::Plan { model, knobs } => plan_only(&model, &knobs)?,
+        Command::Tune {
+            model,
+            knobs,
+            build,
+            yes,
+            out,
+            skip_live_check,
+        } => tune(model, knobs, build, yes, out, skip_live_check)?,
     }
     Ok(())
 }
 
-fn inspect(path: &std::path::Path, raw: bool) -> Result<()> {
+/// Lists a repository's GGUF files, then inspects one quant from its header.
+fn inspect_remote(repo_id: &str, quant: Option<&str>, raw: bool) -> Result<()> {
+    use llama_tuner::{download, hardware::fmt_gib, hf};
+
+    let client = download::client()?;
+    let token = hf::token();
+    let repo = hf::fetch_repo(&client, repo_id, "main", token.as_deref())?;
+    let ggufs = hf::classify(&repo);
+    println!("{} @ {}", repo.id, &repo.commit[..12]);
+    for q in &ggufs.quants {
+        println!(
+            "  {:<14} {:>9}  {} shard(s)",
+            q.label,
+            fmt_gib(q.bytes()),
+            q.shards.len()
+        );
+    }
+    for f in ggufs.mmproj.iter().chain(&ggufs.mtp) {
+        println!("  {:<14} {:>9}  {}", "(sidecar)", fmt_gib(f.size), f.path);
+    }
+    let chosen = match quant {
+        Some(label) => ggufs
+            .quants
+            .iter()
+            .find(|q| q.label.eq_ignore_ascii_case(label))
+            .ok_or_else(|| anyhow::anyhow!("{} has no {label} quant", repo.id))?,
+        None => ggufs
+            .quants
+            .iter()
+            .find(|q| q.label == "Q4_K_M")
+            .or_else(|| ggufs.quants.get(ggufs.quants.len() / 2))
+            .ok_or_else(|| anyhow::anyhow!("{} has no GGUF quants", repo.id))?,
+    };
+    println!();
+    let model = hf::read_remote_model(&client, &repo, chosen, token.as_deref())?;
+    inspect(&model, std::path::Path::new(&chosen.shards[0].path), raw)
+}
+
+fn inspect(
+    model: &llama_tuner::gguf::reader::GgufModel,
+    path: &std::path::Path,
+    raw: bool,
+) -> Result<()> {
     use llama_tuner::gguf::{self, BlockMemory, ModelMetadata, WeightBreakdown};
     use llama_tuner::hardware::fmt_gib;
     use llama_tuner::solver::{self, KvCacheType};
 
-    let model = gguf::reader::read_model(path)?;
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -77,7 +284,7 @@ fn inspect(path: &std::path::Path, raw: bool) -> Result<()> {
             .unwrap_or("unknown");
         println!("  Multimodal projector ({projector}); llama-server loads it with --mmproj");
         if raw {
-            print_raw(&model);
+            print_raw(model);
         }
         return Ok(());
     }
@@ -138,8 +345,12 @@ fn inspect(path: &std::path::Path, raw: bool) -> Result<()> {
         "  Quant         {label}, {:.2} bits per weight in the blocks",
         w.block_bits_per_weight()
     );
-    for ctx in [32_768, 131_072, 262_144] {
-        let ctx = ctx.min(meta.context_length.max(1));
+    let mut contexts: Vec<u32> = [32_768, 131_072, 262_144]
+        .iter()
+        .map(|&c| c.min(meta.context_length.max(1)))
+        .collect();
+    contexts.dedup();
+    for ctx in contexts {
         let bytes: u64 = solver::block_cache_bytes(&meta, ctx, KvCacheType::F16)
             .iter()
             .sum();
@@ -152,7 +363,7 @@ fn inspect(path: &std::path::Path, raw: bool) -> Result<()> {
     }
 
     if raw {
-        print_raw(&model);
+        print_raw(model);
     }
     Ok(())
 }
@@ -213,4 +424,928 @@ fn print_raw(model: &llama_tuner::gguf::reader::GgufModel) {
     for (ty, (count, bytes)) in by_type {
         println!("  type {ty:>2}: {count:>5} tensors, {}", fmt_gib(bytes));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The pipeline
+// ---------------------------------------------------------------------------
+
+/// Models offered in the menu (Requirements §4).
+const PRESETS: &[(&str, &str)] = &[
+    (
+        "Qwen4 35B-A3B (MoE, 1M context, MTP)",
+        "unsloth/Qwen4-35B-A3B-GGUF",
+    ),
+    ("Qwen3.5 35B-A3B (MoE)", "unsloth/Qwen3.5-35B-A3B-GGUF"),
+    ("Qwen3.5 9B (dense)", "unsloth/Qwen3.5-9B-GGUF"),
+    ("GPT-OSS 20B (MoE)", "unsloth/gpt-oss-20b-GGUF"),
+    ("GPT-OSS 120B (MoE)", "unsloth/gpt-oss-120b-GGUF"),
+    (
+        "Granite 4.0 H Small (hybrid Mamba)",
+        "ibm-granite/granite-4.0-h-small-GGUF",
+    ),
+    (
+        "Granite 4.0 H Tiny (hybrid Mamba)",
+        "ibm-granite/granite-4.0-h-tiny-GGUF",
+    ),
+];
+
+/// State shared by the steps of one run.
+struct Session {
+    hw: HardwareProfile,
+    root: PathBuf,
+    client: Client,
+    cache: hf::Cache,
+    install: Option<github::Install>,
+    /// Prompts may be shown.
+    interactive: bool,
+    /// Questions are answered "yes" without asking (`--yes`).
+    assume_yes: bool,
+}
+
+impl Session {
+    fn new(assume_yes: bool) -> Result<Self> {
+        let hw = hardware::detect()?;
+        Ok(Self {
+            hw,
+            root: paths::tuner_home()?,
+            client: download::client()?,
+            cache: hf::Cache::open()?,
+            install: None,
+            interactive: std::io::stdin().is_terminal() && !assume_yes,
+            assume_yes,
+        })
+    }
+
+    fn confirm(&self, question: &str) -> Result<bool> {
+        if self.assume_yes {
+            return Ok(true);
+        }
+        if !self.interactive {
+            bail!("{question} Pass --yes to answer yes without a prompt.");
+        }
+        Ok(inquire::Confirm::new(question)
+            .with_default(true)
+            .prompt()?)
+    }
+
+    fn install(&self) -> Result<&github::Install> {
+        self.install
+            .as_ref()
+            .context("llama.cpp is not installed yet")
+    }
+
+    /// Step 1: install llama.cpp (once per build) and put the GPUs in its order.
+    fn bootstrap(&mut self, build: &BuildArgs) -> Result<()> {
+        let install = match github::resolve(&self.client, &build.channel()) {
+            Ok(release) => {
+                let selection = github::select_assets(&release, &self.hw)?;
+                for note in &selection.notes {
+                    println!("Note: {note}");
+                }
+                println!(
+                    "llama.cpp {} ({} build)",
+                    release.tag_name, selection.backend
+                );
+                github::install(&self.client, &release, &selection, &self.root)?
+            }
+            // Offline: carry on with the newest build already installed.
+            Err(err) if build.build.is_none() => match github::newest_installed(&self.root) {
+                Some(install) => {
+                    println!(
+                        "Could not reach GitHub ({err:#}); using the installed build {}.",
+                        install.tag
+                    );
+                    install
+                }
+                None => return Err(err),
+            },
+            Err(err) => return Err(err),
+        };
+        self.use_install(install);
+        Ok(())
+    }
+
+    /// Adopts an install: its backend, and llama.cpp's device order.
+    fn use_install(&mut self, install: github::Install) {
+        self.hw.backend = install.backend;
+        let listed = std::process::Command::new(install.binary("llama-bench"))
+            .arg("--list-devices")
+            .stdin(std::process::Stdio::null())
+            .output();
+        match listed {
+            Ok(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let devices = hardware::reconcile::parse_list_devices(&text);
+                if !devices.is_empty() {
+                    self.hw.gpus = hardware::reconcile::reconcile(&self.hw.gpus, &devices);
+                }
+            }
+            Err(err) => self
+                .hw
+                .notes
+                .push(format!("Could not list llama.cpp's devices: {err}")),
+        }
+        self.install = Some(install);
+    }
+
+    /// Step 2: the benchmark sweep, or saved results for this build and
+    /// hardware. Without the probe model and permission to fetch it, the
+    /// defaults are used.
+    fn benchmark(&mut self, rerun: bool, allow_download: bool) -> Result<BaseFlags> {
+        let install = self.install()?.clone();
+        if !rerun && let Some(saved) = bench::load_result(&self.root, &install.tag, &self.hw) {
+            println!(
+                "Using saved benchmark results: {}",
+                describe_scored(&saved.chosen)
+            );
+            bench::apply_bandwidth(&mut self.hw, &saved.device_bandwidth);
+            return Ok(saved.chosen.config.into());
+        }
+        let probe = match bench::cached_probe(&self.cache) {
+            Some(path) => path,
+            None if allow_download
+                && self.confirm(
+                    "Download the 1.5 GB benchmark model (IBM Granite 3.3 2B, Q4_K_M)?",
+                )? =>
+            {
+                bench::probe_model(&self.client, &self.cache)?
+            }
+            None => {
+                println!(
+                    "No benchmark results yet, so default flags are used (run `llama-tuner bench`)."
+                );
+                return Ok(BaseFlags::default());
+            }
+        };
+
+        let exe = install.binary("llama-bench");
+        let sweeps = bench::sweep_args(&self.hw, &probe, 3);
+        let mut runs = Vec::new();
+        for (i, args) in sweeps.iter().enumerate() {
+            runs.extend(bench::run(
+                &exe,
+                args,
+                &format!("Benchmarking ({}/{})", i + 1, sweeps.len()),
+            )?);
+        }
+        let scored = bench::score(&runs);
+        let chosen = bench::choose(&scored).context("the benchmark produced no usable results")?;
+        let device_bandwidth = match bench::device_args(&self.hw, &probe, 3) {
+            Some(args) => bench::device_bandwidth(&bench::run(&exe, &args, "Measuring each GPU")?),
+            None => Vec::new(),
+        };
+
+        println!(
+            "Benchmark (probe model, {} prompt + {} generated tokens):",
+            512, 128
+        );
+        for s in &scored {
+            let mark = if s.config == chosen.config { "*" } else { " " };
+            println!("  {mark} {}", describe_scored(s));
+        }
+        for (device, gbps) in &device_bandwidth {
+            println!("    {device}: about {gbps} GB/s measured");
+        }
+        let result = bench::BenchResult {
+            build: install.tag.clone(),
+            hardware_key: bench::hardware_key(&self.hw),
+            scored,
+            chosen,
+            device_bandwidth,
+        };
+        bench::apply_bandwidth(&mut self.hw, &result.device_bandwidth);
+        bench::save_result(&self.root, &result)?;
+        Ok(chosen.config.into())
+    }
+}
+
+fn describe_flags(flags: &BaseFlags) -> String {
+    format!(
+        "-t {} -fa {} -ctk {kv} -ctv {kv}",
+        flags.threads.map_or("auto".to_owned(), |t| t.to_string()),
+        if flags.flash_attn { "on" } else { "off" },
+        kv = flags.kv_cache_type.as_flag()
+    )
+}
+
+fn describe_scored(s: &bench::Scored) -> String {
+    format!(
+        "{}: prefill {:.0} tok/s, generation {:.1} tok/s, score {:.3}",
+        describe_flags(&s.config.into()),
+        s.pp_ts,
+        s.tg_ts,
+        s.score
+    )
+}
+
+// ---- the model ------------------------------------------------------------
+
+enum Source {
+    Hub(String),
+    Local(PathBuf),
+}
+
+fn parse_source(text: &str) -> Result<Source> {
+    let path = Path::new(text);
+    if text.ends_with(".gguf") || path.exists() {
+        return Ok(Source::Local(path.to_path_buf()));
+    }
+    hf::validate_repo_id(text)?;
+    Ok(Source::Hub(text.to_owned()))
+}
+
+/// A model with every quant the solver may choose from.
+struct Target {
+    candidate: ModelCandidate,
+    /// Hugging Face models: the listing, for downloads.
+    hub: Option<(hf::Repo, hf::RepoGgufs)>,
+    /// Local models: the file.
+    local: Option<PathBuf>,
+}
+
+impl Target {
+    fn quant(&self, label: &str) -> Option<&hf::Quant> {
+        self.hub
+            .as_ref()?
+            .1
+            .quants
+            .iter()
+            .find(|q| q.label == label)
+    }
+
+    /// Name clients use, e.g. `Qwen4-35B-A3B-UD-Q4_K_M`.
+    fn alias(&self, quant: &str) -> String {
+        match &self.hub {
+            Some((repo, _)) => {
+                let name = repo.id.rsplit('/').next().unwrap_or(&repo.id);
+                let name = name
+                    .strip_suffix("-GGUF")
+                    .or_else(|| name.strip_suffix("-gguf"))
+                    .unwrap_or(name);
+                format!("{name}-{quant}")
+            }
+            None => self.candidate.name.clone(),
+        }
+    }
+}
+
+fn model_metadata(model: &GgufModel) -> Result<(ModelMetadata, WeightBreakdown)> {
+    if model.header.get_str("general.architecture") == Some("clip") {
+        bail!("this is a vision projector (mmproj), not a language model");
+    }
+    let meta = ModelMetadata::from_gguf(&model.header)?;
+    let weights = WeightBreakdown::from_tensors(&meta, &model.tensors)?;
+    Ok((meta, weights))
+}
+
+fn load_target(session: &Session, source: &Source, only_quant: Option<&str>) -> Result<Target> {
+    match source {
+        Source::Local(path) => {
+            let model = read_model(path)?;
+            let (metadata, weights) = model_metadata(&model)?;
+            let label =
+                llama_tuner::gguf::quant_label_from_path(path).unwrap_or_else(|| "local".into());
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(hf_name_without_shard)
+                .unwrap_or_else(|| "model".into());
+            Ok(Target {
+                candidate: ModelCandidate {
+                    name,
+                    metadata,
+                    variants: vec![QuantVariant { label, weights }],
+                },
+                hub: None,
+                local: Some(path.clone()),
+            })
+        }
+        Source::Hub(id) => {
+            let token = hf::token();
+            let repo = hf::fetch_repo(&session.client, id, "main", token.as_deref())?;
+            let ggufs = hf::classify(&repo);
+            let has_q8 = ggufs
+                .quants
+                .iter()
+                .any(|q| q.label.eq_ignore_ascii_case("Q8_0"));
+            let quants: Vec<hf::Quant> = ggufs
+                .quants
+                .iter()
+                .filter(|q| match only_quant {
+                    Some(label) => q.label.eq_ignore_ascii_case(label),
+                    // 16- and 32-bit files are no better than Q8_0 and twice the size.
+                    None => {
+                        !(has_q8
+                            && matches!(
+                                q.label.to_ascii_uppercase().as_str(),
+                                "F16" | "BF16" | "F32"
+                            ))
+                    }
+                })
+                .cloned()
+                .collect();
+            if quants.is_empty() {
+                let available: Vec<&str> = ggufs.quants.iter().map(|q| q.label.as_str()).collect();
+                bail!(
+                    "{id} has no {} (available: {})",
+                    only_quant.unwrap_or("GGUF quants"),
+                    available.join(", ")
+                );
+            }
+            println!(
+                "Reading the headers of {} quant(s) of {id} (no model download yet)…",
+                quants.len()
+            );
+            let models = hf::read_remote_models(&session.client, &repo, &quants, token.as_deref());
+            let mut metadata = None;
+            let mut variants = Vec::new();
+            for (quant, model) in quants.iter().zip(models) {
+                match model.and_then(|m| model_metadata(&m)) {
+                    Ok((meta, weights)) => {
+                        metadata.get_or_insert(meta);
+                        variants.push(QuantVariant {
+                            label: quant.label.clone(),
+                            weights,
+                        });
+                    }
+                    Err(err) => println!("  skipping {}: {err:#}", quant.label),
+                }
+            }
+            let metadata = metadata.with_context(|| format!("could not read any quant of {id}"))?;
+            Ok(Target {
+                candidate: ModelCandidate {
+                    name: id.clone(),
+                    metadata,
+                    variants,
+                },
+                hub: Some((repo, ggufs)),
+                local: None,
+            })
+        }
+    }
+}
+
+fn hf_name_without_shard(name: &str) -> String {
+    match llama_tuner::gguf::reader::split_shard_name(name) {
+        Some((prefix, _, _)) => prefix.to_owned(),
+        None => name.trim_end_matches(".gguf").to_owned(),
+    }
+}
+
+// ---- choices --------------------------------------------------------------
+
+fn select<T: Copy>(question: &str, options: &[(&str, T)], default: usize) -> Result<T> {
+    let labels: Vec<&str> = options.iter().map(|(label, _)| *label).collect();
+    let picked = inquire::Select::new(question, labels.clone())
+        .with_starting_cursor(default)
+        .prompt()?;
+    let i = labels
+        .iter()
+        .position(|l| *l == picked)
+        .expect("picked from the list");
+    Ok(options[i].1)
+}
+
+fn choose_model(session: &Session) -> Result<Source> {
+    if !session.interactive {
+        bail!("name a model: a Hugging Face repository (ORG/NAME) or a local .gguf file");
+    }
+    let mut repos: Vec<String> = PRESETS.iter().map(|(_, repo)| (*repo).to_owned()).collect();
+    let mut labels: Vec<String> = PRESETS
+        .iter()
+        .map(|(label, repo)| format!("{label}  [{repo}]"))
+        .collect();
+    let mut cached: Vec<String> = session
+        .cache
+        .local_ggufs()
+        .into_iter()
+        .map(|(repo, _)| repo)
+        .collect();
+    cached.dedup();
+    for repo in cached {
+        if !repos.contains(&repo) && repo != bench::PROBE_REPO {
+            labels.push(format!("Downloaded earlier  [{repo}]"));
+            repos.push(repo);
+        }
+    }
+    labels.push("Another Hugging Face repository…".into());
+    labels.push("A local GGUF file…".into());
+    let picked = inquire::Select::new("Model:", labels.clone()).prompt()?;
+    let i = labels
+        .iter()
+        .position(|l| *l == picked)
+        .expect("picked from the list");
+    if let Some(repo) = repos.get(i) {
+        return Ok(Source::Hub(repo.clone()));
+    }
+    if i == repos.len() {
+        let id = inquire::Text::new("Repository (ORG/NAME):").prompt()?;
+        hf::validate_repo_id(id.trim())?;
+        return Ok(Source::Hub(id.trim().to_owned()));
+    }
+    let path = inquire::Text::new("Path to a .gguf file (any shard):").prompt()?;
+    Ok(Source::Local(PathBuf::from(path.trim())))
+}
+
+struct Choices {
+    prefs: Preferences,
+    workload: Workload,
+}
+
+fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Choices> {
+    let ask = session.interactive;
+    let priority = match knobs.priority {
+        Some(PriorityArg::MaxQuality) => QualityPriority::MaxQuality,
+        Some(PriorityArg::Balanced) => QualityPriority::Balanced,
+        Some(PriorityArg::MaxSpeed) => QualityPriority::MaxSpeed,
+        None if ask && target.candidate.variants.len() > 1 => select(
+            "Quality or speed:",
+            &[
+                (
+                    "Max Quality (5.25+ bits per weight: Q5–Q8)",
+                    QualityPriority::MaxQuality,
+                ),
+                (
+                    "Balanced (4–5.25 bits: Q4 / IQ4)",
+                    QualityPriority::Balanced,
+                ),
+                (
+                    "Max Speed / low footprint (under 4 bits)",
+                    QualityPriority::MaxSpeed,
+                ),
+            ],
+            1,
+        )?,
+        // One quant (`--quant`, or a local file): the choice is already
+        // made, so take its tier rather than reject it for being in another.
+        None if target.candidate.variants.len() == 1 => QualityPriority::for_bits_per_weight(
+            target.candidate.variants[0].weights.block_bits_per_weight(),
+        ),
+        None => QualityPriority::Balanced,
+    };
+    let has_mmproj = target
+        .hub
+        .as_ref()
+        .is_some_and(|(_, g)| !g.mmproj.is_empty());
+    let workload = match knobs.workload {
+        Some(WorkloadArg::Coding) => Workload::CodingAgents,
+        Some(WorkloadArg::Chat) => Workload::FastChat,
+        Some(WorkloadArg::Vision) => Workload::Vision,
+        None if ask => {
+            let mut options = vec![
+                (
+                    "Coding & Agents (tool calls, reasoning, MTP drafts)",
+                    Workload::CodingAgents,
+                ),
+                ("Fast Chat (no thinking phase)", Workload::FastChat),
+            ];
+            if has_mmproj {
+                options.push(("Vision (attach the image projector)", Workload::Vision));
+            }
+            select("Workload:", &options, 0)?
+        }
+        None => Workload::CodingAgents,
+    };
+    let trained = target.candidate.metadata.context_length.max(1);
+    let default_context = if workload == Workload::CodingAgents {
+        65_536
+    } else {
+        32_768
+    }
+    .min(trained);
+    let context_tokens = match knobs.context {
+        Some(c) => c,
+        None if ask => {
+            let all = [
+                ("32K", 32_768),
+                ("64K", 65_536),
+                ("128K", 131_072),
+                ("256K", 262_144),
+                ("512K", 524_288),
+            ];
+            let options: Vec<(&str, u32)> =
+                all.iter().copied().filter(|&(_, c)| c <= trained).collect();
+            let options = if options.is_empty() {
+                vec![("32K", 32_768)]
+            } else {
+                options
+            };
+            let default = options
+                .iter()
+                .position(|&(_, c)| c == default_context)
+                .unwrap_or(0);
+            select("Context window:", &options, default)?
+        }
+        None => default_context,
+    };
+    let headroom = match knobs.headroom {
+        Some(HeadroomArg::Aggressive) => Headroom::Aggressive,
+        Some(HeadroomArg::Balanced) => Headroom::Balanced,
+        Some(HeadroomArg::Light) => Headroom::Light,
+        None if ask => select(
+            "Memory to leave for other apps:",
+            &[
+                (
+                    "Aggressive (most memory for the model)",
+                    Headroom::Aggressive,
+                ),
+                ("Balanced", Headroom::Balanced),
+                ("Light / background (keep plenty free)", Headroom::Light),
+            ],
+            1,
+        )?,
+        None => Headroom::Balanced,
+    };
+    Ok(Choices {
+        prefs: Preferences {
+            headroom,
+            priority,
+            context_tokens,
+            display_vram_reserve_override: knobs.display_reserve.map(|g| g * GIB),
+            mtp: workload == Workload::CodingAgents,
+        },
+        workload,
+    })
+}
+
+// ---- planning -------------------------------------------------------------
+
+/// Solves, keeping MTP only if the chosen quant carries the draft layer.
+fn solve(
+    hw: &HardwareProfile,
+    target: &Target,
+    prefs: &Preferences,
+    base: &BaseFlags,
+) -> Result<LaunchPlan> {
+    let mut plan = solver::solve(hw, &target.candidate, prefs, base)?;
+    let has_mtp = target
+        .candidate
+        .variants
+        .iter()
+        .find(|v| v.label == plan.quant)
+        .is_some_and(|v| v.weights.mtp_bytes > 0);
+    if plan.mtp && !has_mtp {
+        plan = solver::solve(
+            hw,
+            &target.candidate,
+            &Preferences {
+                mtp: false,
+                ..prefs.clone()
+            },
+            base,
+        )?;
+    }
+    Ok(plan)
+}
+
+/// Whether the vision projector must stay on the CPU: it may use the first
+/// GPU only if reserving room for it there leaves the model's placement
+/// unchanged.
+fn mmproj_on_cpu(
+    hw: &HardwareProfile,
+    target: &Target,
+    prefs: &Preferences,
+    base: &BaseFlags,
+    plan: &LaunchPlan,
+    bytes: u64,
+) -> bool {
+    let mut trial = hw.clone();
+    // The projector's weights plus room for its compute buffers.
+    let extra = bytes + 512 * hardware::MIB;
+    let Some(gpu) = trial.gpus.iter_mut().find(|g| hw.backend.can_use(g)) else {
+        return true;
+    };
+    gpu.vram_total_bytes = gpu.vram_total_bytes.saturating_sub(extra);
+    gpu.vram_free_bytes = gpu.vram_free_bytes.map(|f| f.saturating_sub(extra));
+    match solve(&trial, target, prefs, base) {
+        Ok(p) => {
+            !(p.quant == plan.quant
+                && p.gpu_layers == plan.gpu_layers
+                && p.tensor_split == plan.tensor_split
+                && p.tensor_overrides == plan.tensor_overrides)
+        }
+        Err(_) => true,
+    }
+}
+
+fn print_plan(plan: &LaunchPlan, target: &Target) {
+    let download = target
+        .quant(&plan.quant)
+        .map(|q| format!(", {} file", fmt_gib(q.bytes())))
+        .unwrap_or_default();
+    println!(
+        "\nPlan: {} ({:.2} bits per weight, {:?} tier{download})",
+        plan.quant, plan.bits_per_weight, plan.tier
+    );
+    println!(
+        "  Context      {} tokens; cache {} ({} on GPUs)",
+        plan.context_tokens,
+        fmt_gib(plan.memory.cache_bytes),
+        fmt_gib(plan.memory.cache_on_gpu_bytes)
+    );
+    for d in &plan.memory.devices {
+        println!(
+            "  {:<12} {} layers, {} of {} usable",
+            d.name,
+            d.layers,
+            fmt_gib(d.planned_bytes),
+            fmt_gib(d.usable_bytes)
+        );
+    }
+    let lazy = if plan.memory.ple_on_disk {
+        "; per-layer embeddings read from disk"
+    } else {
+        ""
+    };
+    println!(
+        "  System RAM   {} of {} usable{lazy}",
+        fmt_gib(plan.memory.host_bytes),
+        fmt_gib(plan.memory.host_usable_bytes)
+    );
+    for note in &plan.notes {
+        println!("  Note: {note}");
+    }
+}
+
+fn plan_only(model: &str, knobs: &Knobs) -> Result<()> {
+    let mut session = Session::new(false)?;
+    // Planning makes no downloads: use an installed build if there is one.
+    let base = match github::newest_installed(&session.root) {
+        Some(install) => {
+            session.use_install(install);
+            session.benchmark(false, false)?
+        }
+        None => {
+            println!(
+                "llama.cpp is not installed yet, so the GPU order is not verified (run `llama-tuner bootstrap`)."
+            );
+            BaseFlags::default()
+        }
+    };
+    let target = load_target(&session, &parse_source(model)?, knobs.quant.as_deref())?;
+    let choices = choose_knobs(&session, knobs, &target)?;
+    let plan = solve(&session.hw, &target, &choices.prefs, &base)?;
+    print_plan(&plan, &target);
+    Ok(())
+}
+
+// ---- tune -----------------------------------------------------------------
+
+fn tune(
+    model: Option<String>,
+    knobs: Knobs,
+    build: BuildArgs,
+    yes: bool,
+    out: Option<PathBuf>,
+    skip_live_check: bool,
+) -> Result<()> {
+    let mut session = Session::new(yes)?;
+    print!("{}", session.hw);
+
+    let source = match model {
+        Some(text) => parse_source(&text)?,
+        None => choose_model(&session)?,
+    };
+    let target = load_target(&session, &source, knobs.quant.as_deref())?;
+    let choices = choose_knobs(&session, &knobs, &target)?;
+
+    println!("\nStep 1: llama.cpp");
+    session.bootstrap(&build)?;
+    println!("\nStep 2: benchmark");
+    let base = session.benchmark(false, true)?;
+
+    println!("\nStep 3: plan");
+    let mut plan = solve(&session.hw, &target, &choices.prefs, &base)?;
+    let mut mmproj_file = None;
+    let mut mmproj_cpu = false;
+    if choices.workload == Workload::Vision {
+        let picked = target
+            .hub
+            .as_ref()
+            .and_then(|(_, g)| hf::pick_mmproj(&g.mmproj))
+            .cloned();
+        match picked {
+            Some(file) => {
+                mmproj_cpu = mmproj_on_cpu(
+                    &session.hw,
+                    &target,
+                    &choices.prefs,
+                    &base,
+                    &plan,
+                    file.size,
+                );
+                mmproj_file = Some(file);
+            }
+            None => println!("Note: this model has no vision projector; Vision mode adds nothing."),
+        }
+    }
+    print_plan(&plan, &target);
+
+    // Step 4: download what is missing.
+    let model_path = match (&target.hub, &target.local) {
+        (_, Some(path)) => path.clone(),
+        (Some((repo, _)), None) => {
+            let quant = target
+                .quant(&plan.quant)
+                .expect("the solver picks from the listing");
+            let mut files: Vec<&hf::RepoFile> = quant.shards.iter().collect();
+            files.extend(mmproj_file.as_ref());
+            let missing: Vec<&hf::RepoFile> = files
+                .iter()
+                .copied()
+                .filter(|f| session.cache.cached(repo, f).is_none())
+                .collect();
+            let bytes: u64 = missing.iter().map(|f| f.size).sum();
+            if bytes > 0 {
+                if let Some(free) = paths::free_disk_bytes(&session.cache.root)
+                    && free < bytes + 2 * GIB
+                {
+                    bail!(
+                        "the download needs {} but only {} is free under {}",
+                        fmt_gib(bytes),
+                        fmt_gib(free),
+                        session.cache.root.display()
+                    );
+                }
+                if !session.confirm(&format!("Download {} ({})?", plan.quant, fmt_gib(bytes)))? {
+                    bail!("stopped before downloading");
+                }
+            }
+            let token = hf::token();
+            let mut first = None;
+            for file in &quant.shards {
+                let path = session
+                    .cache
+                    .download(&session.client, repo, file, token.as_deref())?;
+                first.get_or_insert(path);
+            }
+            first.expect("a quant has at least one shard")
+        }
+        (None, None) => unreachable!("a target is local or on the Hub"),
+    };
+    let mmproj_path = match (&mmproj_file, &target.hub) {
+        (Some(file), Some((repo, _))) => Some(session.cache.download(
+            &session.client,
+            repo,
+            file,
+            hf::token().as_deref(),
+        )?),
+        _ => None,
+    };
+
+    // Step 5: check the plan with llama.cpp itself.
+    println!("\nStep 4: check");
+    let install = session.install()?.clone();
+    let fitted = check_plan(&install, &mut plan, &model_path, &target)?;
+    let alias = target.alias(&plan.quant);
+    let parts = SpecParts {
+        server: install.binary("llama-server"),
+        model: model_path.clone(),
+        alias,
+        workload: choices.workload,
+        mmproj: mmproj_path.clone(),
+        mmproj_on_cpu: mmproj_cpu,
+    };
+    let mut live = None;
+    let mut refitted = None;
+    if !skip_live_check {
+        let log = session.root.join("logs").join("live-check.log");
+        let timeout = Duration::from_secs(900);
+        match validate::live_check(&parts.spec(&plan), &log, timeout) {
+            Ok(result) => live = Some(result),
+            Err(err) if !fitted => {
+                println!("The planned placement did not run: {err:#}");
+                println!("Asking llama.cpp's fitter for a placement instead…");
+                let fit = validate::fit_placement(
+                    &install.binary("llama-fit-params"),
+                    &plan,
+                    &model_path,
+                )?;
+                let mut retry = plan.clone();
+                validate::adopt(&mut retry, fit);
+                live = Some(validate::live_check(&parts.spec(&retry), &log, timeout)?);
+                refitted = Some(retry);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let plan = refitted.unwrap_or(plan);
+    let spec = parts.spec(&plan);
+    if let Some(r) = &live {
+        println!(
+            "Live check: loaded in {:.0} s; prefill {:.0} tok/s ({} tokens), generation {:.1} tok/s ({} tokens)",
+            r.load_seconds,
+            r.prompt_per_second,
+            r.prompt_tokens,
+            r.generated_per_second,
+            r.generated_tokens
+        );
+        if let Some((drafted, accepted)) = r.draft {
+            println!("  MTP drafts accepted: {accepted} of {drafted}");
+        }
+    }
+
+    // Step 6: the launcher.
+    let dir = match out {
+        Some(dir) => dir,
+        None => std::env::current_dir()?,
+    };
+    let launcher = emitter::write_launcher(&dir, &spec)?;
+    println!("\nWrote {}", launcher.display());
+    println!(
+        "\nCommand:\n  {}\n",
+        emitter::command_line(&spec, Shell::for_this_os())
+    );
+    print!("{}", emitter::ide_snippet(&spec));
+    if Shell::for_this_os() == Shell::PowerShell {
+        println!(
+            "\nIf PowerShell refuses to run scripts: powershell -ExecutionPolicy Bypass -File \"{}\"",
+            launcher.display()
+        );
+    }
+    Ok(())
+}
+
+/// The parts of a [`LaunchSpec`] that do not depend on the plan. A spec
+/// borrows its plan, so after a refit it is rebuilt around the new plan.
+struct SpecParts {
+    server: PathBuf,
+    model: PathBuf,
+    alias: String,
+    workload: Workload,
+    mmproj: Option<PathBuf>,
+    mmproj_on_cpu: bool,
+}
+
+impl SpecParts {
+    // The explicit `'a` says the spec lives no longer than the plan it borrows.
+    fn spec<'a>(&self, plan: &'a LaunchPlan) -> LaunchSpec<'a> {
+        LaunchSpec {
+            server: self.server.clone(),
+            model: self.model.clone(),
+            alias: self.alias.clone(),
+            plan,
+            workload: self.workload,
+            port: emitter::DEFAULT_PORT,
+            mmproj: self.mmproj.clone(),
+            mmproj_on_cpu: self.mmproj_on_cpu,
+            mtp_sidecar: None,
+        }
+    }
+}
+
+/// Compares the plan with llama.cpp's own memory estimate and switches to
+/// llama.cpp's fitter if it does not fit. Returns whether it switched.
+fn check_plan(
+    install: &github::Install,
+    plan: &mut LaunchPlan,
+    model: &Path,
+    target: &Target,
+) -> Result<bool> {
+    let exe = install.binary("llama-fit-params");
+    let uses = match validate::fit_print(&exe, plan, model) {
+        Ok(uses) => uses,
+        Err(err) => {
+            if format!("{err:#}").contains("unknown model architecture") {
+                bail!(
+                    "this model's architecture ({}) is newer than llama.cpp {}. Try `--build newest`, or wait for the next stable release.",
+                    target.candidate.metadata.architecture,
+                    install.tag
+                );
+            }
+            return Err(err);
+        }
+    };
+    let over = validate::overruns(&uses, plan);
+    for u in &uses {
+        println!(
+            "  llama.cpp estimate {:<6} {} (weights {} MiB, cache {} MiB, compute {} MiB)",
+            u.device,
+            fmt_gib(u.total_bytes()),
+            u.model_mib,
+            u.context_mib,
+            u.compute_mib
+        );
+    }
+    if over.is_empty() {
+        println!("  The plan fits llama.cpp's estimate.");
+        return Ok(false);
+    }
+    for o in &over {
+        println!(
+            "  {} would need {}, but {} is usable",
+            o.device,
+            fmt_gib(o.needed_bytes),
+            fmt_gib(o.usable_bytes)
+        );
+    }
+    println!("  Asking llama.cpp's fitter for a placement instead…");
+    let fit = validate::fit_placement(&exe, plan, model)?;
+    validate::adopt(plan, fit);
+    Ok(true)
 }

@@ -263,7 +263,7 @@ pub struct DeviceEstimate {
 }
 
 /// Memory figures behind a [`LaunchPlan`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MemoryEstimate {
     pub devices: Vec<DeviceEstimate>,
     /// Resident system RAM: CPU-side weights, caches and compute buffers.
@@ -1263,16 +1263,21 @@ mod tests {
         w
     }
 
+    /// Quants of unsloth/Qwen4-35B-A3B-GGUF with the bits per weight their
+    /// headers report for the repeating blocks (`llama-tuner inspect --hf …
+    /// --quant …`, commit 85a51187). Unsloth's dynamic quants run 0.5–0.8
+    /// bits heavier than their names suggest, which is why tiers go by bits.
     const QWEN4_QUANTS: &[(&str, f64)] = &[
-        ("Q8_0", 8.5),
+        ("Q8_0", 8.52),
         ("UD-Q6_K_XL", 6.688), // the measured file
-        ("Q6_K", 6.56),
-        ("UD-Q5_K_XL", 5.7),
-        ("Q4_K_M", 4.85),
-        ("UD-Q4_K_XL", 4.7),
-        ("UD-IQ4_XS", 4.3),
-        ("IQ3_M", 3.7),
-        ("UD-IQ3_XXS", 3.1),
+        ("UD-Q6_K", 6.42),
+        ("UD-Q5_K_XL", 6.15),
+        ("UD-Q4_K_XL", 5.50),
+        ("UD-Q4_K_M", 5.21),
+        ("UD-IQ4_XS", 4.50),
+        ("UD-Q3_K_XL", 4.27),
+        ("UD-Q2_K_XL", 3.52),
+        ("UD-IQ2_M", 3.28),
     ];
 
     fn qwen4_with(quants: &[(&str, f64)]) -> ModelCandidate {
@@ -1644,14 +1649,17 @@ mod tests {
     }
 
     #[test]
-    fn profile_b_balanced_fits_on_the_fast_gpu_alone() {
+    fn profile_b_balanced_keeps_every_block_on_the_fast_gpu() {
         let prefs = with(QualityPriority::Balanced, 32_768, prefs_b());
         let plan = solve_default(&profile_b(), &qwen4(), &prefs);
 
-        // Q4_K_M has the most bits per weight in the Balanced tier: 19.2 GiB
-        // of blocks plus 1 GiB of cache fits the 3090 Ti on its own.
-        assert_eq!(plan.quant, "Q4_K_M");
-        assert_eq!(plan.tensor_split, Some(vec![42, 0]));
+        // UD-Q4_K_M has the most bits per weight in the Balanced tier. All 40
+        // blocks and their cache fit the 3090 Ti; only the output layer and
+        // the MTP block (2 llama.cpp layers) go to the 5060 Ti, and no
+        // experts leave VRAM.
+        assert_eq!(plan.quant, "UD-Q4_K_M");
+        assert_eq!(plan.gpu_layers, 42);
+        assert_eq!(plan.tensor_split, Some(vec![40, 2]));
         assert_eq!(
             plan.tensor_overrides,
             vec![PLE_TO_CPU.to_owned()],
@@ -1680,22 +1688,29 @@ mod tests {
     }
 
     #[test]
-    fn profile_b_mtp_draft_layer_spills_onto_the_second_gpu() {
+    fn profile_b_mtp_draft_cache_goes_to_the_second_gpu() {
         let prefs = Preferences {
             mtp: true,
             ..with(QualityPriority::Balanced, 32_768, prefs_b())
         };
         let plan = solve_default(&profile_b(), &qwen4(), &prefs);
+        let without = solve_default(
+            &profile_b(),
+            &qwen4(),
+            &with(QualityPriority::Balanced, 32_768, prefs_b()),
+        );
 
-        // The draft layer's weights, cache and logits no longer fit beside
-        // the whole model on the 3090 Ti. All 40 blocks stay there; the
-        // output layer and the MTP block (2 llama.cpp layers) move to the
-        // 5060 Ti. No experts need to leave VRAM.
+        // The draft context's cache and logits land with the MTP block on
+        // the 5060 Ti; the placement itself is unchanged and no experts
+        // need to leave VRAM.
         assert!(plan.mtp);
-        assert_eq!(plan.quant, "Q4_K_M");
-        assert_eq!(plan.gpu_layers, 42);
+        assert_eq!(plan.quant, "UD-Q4_K_M");
         assert_eq!(plan.tensor_split, Some(vec![40, 2]));
         assert_eq!(plan.tensor_overrides, vec![PLE_TO_CPU.to_owned()]);
+        assert!(
+            plan.memory.devices[1].planned_bytes > without.memory.devices[1].planned_bytes,
+            "MTP adds its draft cache to the second GPU"
+        );
         assert_within_budget(&plan);
     }
 
@@ -1707,7 +1722,7 @@ mod tests {
         let prefs = with(QualityPriority::Balanced, 32_768, Preferences::default());
         let plan = solve_default(&profile_c(), &qwen4(), &prefs);
 
-        assert_eq!(plan.quant, "Q4_K_M"); // about 22 GiB resident
+        assert_eq!(plan.quant, "UD-Q4_K_M"); // about 23 GiB resident
         assert_eq!(plan.backend, Backend::Cpu);
         assert_eq!(plan.gpu_layers, 0);
         assert_eq!(plan.tensor_split, None);
@@ -1754,8 +1769,8 @@ mod tests {
     fn profile_c_max_quality_falls_back_to_a_lighter_tier() {
         let prefs = with(QualityPriority::MaxQuality, 32_768, Preferences::default());
         let plan = solve_default(&profile_c(), &qwen4(), &prefs);
-        // UD-Q5_K_XL needs about 25 GiB resident, over the 24 GiB budget.
-        assert_eq!(plan.quant, "Q4_K_M");
+        // Every Max Quality quant needs more than the 24 GiB budget.
+        assert_eq!(plan.quant, "UD-Q4_K_M");
         assert_eq!(plan.tier, QualityPriority::Balanced);
         assert!(
             plan.notes
@@ -1803,14 +1818,15 @@ mod tests {
             64,
             vec![gpu],
         );
-        let model = qwen4_with(&[("IQ3_M", 3.7), ("UD-IQ3_XXS", 3.1)]);
+        let model = qwen4_with(&[("UD-Q2_K_XL", 3.52), ("UD-IQ2_XXS", 2.53)]);
         let prefs = with(QualityPriority::MaxSpeed, 32_768, Preferences::default());
 
         let plan = solve_default(&hw, &model, &prefs);
 
-        // IQ3_M (16.4 GiB on the GPU) would need some experts in RAM;
-        // UD-IQ3_XXS (13.9 GiB) fits in the 14.5 GiB left after the margin and scratch.
-        assert_eq!(plan.quant, "UD-IQ3_XXS");
+        // UD-Q2_K_XL (about 15.6 GiB on the GPU) would need some experts in
+        // RAM; UD-IQ2_XXS (about 11.5 GiB) fits in the 14.5 GiB left after the
+        // margin and scratch.
+        assert_eq!(plan.quant, "UD-IQ2_XXS");
         assert_eq!(plan.tensor_overrides, vec![PLE_TO_CPU.to_owned()]);
         assert_within_budget(&plan);
     }

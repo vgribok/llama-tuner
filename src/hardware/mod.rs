@@ -231,6 +231,10 @@ pub struct GpuInfo {
     pub gpu_cores: Option<u32>,
     /// llama.cpp's device name (e.g. `CUDA0`), filled in by [`reconcile`].
     pub backend_device: Option<String>,
+    /// NVIDIA only: CUDA compute capability as `(major, minor)`, e.g. `(8, 6)`.
+    pub compute_capability: Option<(u32, u32)>,
+    /// NVIDIA only: driver version, e.g. `581.57`.
+    pub driver_version: Option<String>,
 }
 
 impl GpuInfo {
@@ -248,6 +252,8 @@ impl GpuInfo {
             unified_memory: false,
             gpu_cores: None,
             backend_device: None,
+            compute_capability: None,
+            driver_version: None,
         }
     }
 }
@@ -406,15 +412,25 @@ pub fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuInfo> {
     text.lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-            // A slice pattern with `let ... else`: bind exactly four fields,
-            // or skip the line. GPU names never contain commas.
-            let [_index, name, total_mib, free_mib] = fields.as_slice() else {
-                return None;
+            // Slice patterns: four fields from older queries, six with the
+            // driver version and compute capability. GPU names never contain commas.
+            let (name, total_mib, free_mib, extra) = match fields.as_slice() {
+                [_index, name, total, free] => (*name, *total, *free, None),
+                [_index, name, total, free, driver, cc] => {
+                    (*name, *total, *free, Some((*driver, *cc)))
+                }
+                _ => return None,
             };
             let total_mib: u64 = total_mib.parse().ok()?;
-            let mut gpu = GpuInfo::new(*name, GpuVendor::Nvidia, total_mib * MIB);
+            let mut gpu = GpuInfo::new(name, GpuVendor::Nvidia, total_mib * MIB);
             // Some datacenter cards report "[N/A]" here; leave it unknown.
             gpu.vram_free_bytes = free_mib.parse::<u64>().ok().map(|mib| mib * MIB);
+            if let Some((driver, cc)) = extra {
+                gpu.driver_version = Some(driver.to_owned()).filter(|d| !d.starts_with('['));
+                gpu.compute_capability = cc
+                    .split_once('.')
+                    .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
+            }
             Some(gpu)
         })
         .collect()
@@ -439,6 +455,8 @@ pub fn merge_nvidia_smi(gpus: &mut Vec<GpuInfo>, readings: Vec<GpuInfo>) {
                 merged[i] = true;
                 gpus[i].vram_total_bytes = reading.vram_total_bytes;
                 gpus[i].vram_free_bytes = reading.vram_free_bytes;
+                gpus[i].compute_capability = reading.compute_capability;
+                gpus[i].driver_version = reading.driver_version;
             }
             None => {
                 gpus.push(reading);
@@ -592,6 +610,17 @@ mod tests {
         assert_eq!(gpus[0].vram_free_bytes, Some(23012 * MIB));
         assert_eq!(gpus[0].bandwidth_gbps, Some(1008));
         assert_eq!(gpus[1].vram_free_bytes, None);
+        assert_eq!(
+            gpus[0].compute_capability, None,
+            "older query has no capability"
+        );
+
+        let full = "0, NVIDIA GeForce RTX 3090 Ti, 24564, 23012, 581.57, 8.6\n\
+                    1, NVIDIA GeForce RTX 5060 Ti, 16311, 15200, 581.57, 12.0\n";
+        let gpus = parse_nvidia_smi_csv(full);
+        assert_eq!(gpus[0].compute_capability, Some((8, 6)));
+        assert_eq!(gpus[1].compute_capability, Some((12, 0)));
+        assert_eq!(gpus[1].driver_version.as_deref(), Some("581.57"));
     }
 
     #[test]

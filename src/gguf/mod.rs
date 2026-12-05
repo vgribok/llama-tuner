@@ -89,8 +89,12 @@ impl ModelMetadata {
         let value_length = num32("attention.value_length").unwrap_or(key_length);
 
         let recurrent = recurrent_blocks(file, &arch, n, &kv_heads);
-        let swa = sliding_window_blocks(get("attention.sliding_window_pattern"), n);
-        let window = num32("attention.sliding_window").unwrap_or(0);
+        let (window, swa) = sliding_window_blocks(
+            &arch,
+            n,
+            num32("attention.sliding_window"),
+            get("attention.sliding_window_pattern"),
+        );
 
         let blocks = (0..n)
             .map(|i| {
@@ -176,8 +180,8 @@ fn per_layer(value: Option<&MetaValue>, n: usize, default: u32) -> Vec<u32> {
 
 /// Which blocks are recurrent, in llama.cpp's order of precedence: an explicit
 /// `attention.recurrent_layers` list, then `full_attention_interval`
-/// (Qwen3-Next style: every k-th block, counting from 1, is attention),
-/// then all-recurrent architectures, then blocks with zero KV heads.
+/// (every k-th block, counting from 1, is attention), then all-recurrent
+/// architectures, then blocks with zero KV heads.
 fn recurrent_blocks(file: &GgufFile, arch: &str, n: usize, kv_heads: &[u32]) -> Vec<bool> {
     if let Some(list) = file
         .get(&format!("{arch}.attention.recurrent_layers"))
@@ -187,8 +191,13 @@ fn recurrent_blocks(file: &GgufFile, arch: &str, n: usize, kv_heads: &[u32]) -> 
             .map(|i| list.get(i).is_some_and(|&v| v != 0))
             .collect();
     }
+    // The Qwen3-Next family hard-codes an interval of 4 when the file has none
+    // (llama.cpp `src/models/qwen3next.cpp`, `qwen35*.cpp`, `qwen4exp.cpp`).
+    let default_interval =
+        matches!(arch, "qwen3next" | "qwen35" | "qwen35moe" | "qwen4exp").then_some(4);
     if let Some(k) = file
         .get_u64(&format!("{arch}.full_attention_interval"))
+        .or(default_interval)
         .filter(|&k| k > 1)
     {
         return (0..n).map(|i| !(i as u64 + 1).is_multiple_of(k)).collect();
@@ -199,22 +208,72 @@ fn recurrent_blocks(file: &GgufFile, arch: &str, n: usize, kv_heads: &[u32]) -> 
     kv_heads.iter().map(|&h| h == 0).collect()
 }
 
-/// `attention.sliding_window_pattern` is either a per-layer boolean list or a
-/// period `p`, where block `i` is sliding-window when `i % p < p − 1`.
-fn sliding_window_blocks(pattern: Option<&MetaValue>, n: usize) -> Vec<bool> {
-    match pattern {
-        Some(MetaValue::Ints(flags)) => (0..n)
-            .map(|i| flags.get(i).is_some_and(|&f| f != 0))
-            .collect(),
-        Some(other) => match other.as_u64() {
-            Some(0) => vec![true; n],
-            Some(p) => (0..n as u64).map(|i| i % p < p - 1).collect(),
-            None => vec![false; n],
-        },
-        // A window with no pattern: assume full attention everywhere. This
-        // overestimates the cache, which errs on the safe side.
-        None => vec![false; n],
+/// Sliding-window layout llama.cpp sets in code, used when the file has no
+/// `sliding_window_pattern`: `(window, period, dense_first)`. With period
+/// `p`, block `i` is sliding-window when `i % p < p − 1` (the last block of
+/// each group is full attention), or when `i % p != 0` if `dense_first`.
+///
+/// Taken from `load_arch_hparams` in llama.cpp `src/models/<arch>.cpp`
+/// (build b12995). An architecture missing here falls back to full
+/// attention everywhere, which overestimates the cache: safe, not tight.
+fn default_swa(arch: &str, n: usize, window_key: Option<u32>) -> Option<(u32, u32, bool)> {
+    let window = window_key.unwrap_or(0);
+    let when_set = |period| (window > 0).then_some((window, period, false));
+    match arch {
+        "gemma2" => Some((window_key.unwrap_or(4096), 2, false)),
+        "gemma3" => when_set(6),
+        "gemma3n" => when_set(5),
+        "gpt-oss" => when_set(2),
+        "cohere2" | "olmo2" | "afmoe" | "mellum" => when_set(4),
+        "exaone-moe" => Some((window_key.unwrap_or(128), 4, false)),
+        // Only the 32B (64-block) EXAONE 4 uses sliding windows.
+        "exaone4" if n == 64 => Some((window_key.unwrap_or(4096), 4, false)),
+        "smallthinker" => (window > 0).then_some((4096, 4, true)),
+        // Llama 4 uses 8192-token chunked attention on 3 of every 4 blocks,
+        // which caches about as much as a sliding window of that size.
+        "llama4" if window_key != Some(0) => Some((8192, 4, false)),
+        _ => None,
     }
+}
+
+/// The sliding window size and which blocks use it. A pattern in the file
+/// (a per-layer list, or a period) overrides the architecture default.
+fn sliding_window_blocks(
+    arch: &str,
+    n: usize,
+    window_key: Option<u32>,
+    pattern: Option<&MetaValue>,
+) -> (u32, Vec<bool>) {
+    let default = default_swa(arch, n, window_key);
+    let window = default.map_or(window_key.unwrap_or(0), |(w, _, _)| w);
+    if window == 0 {
+        return (0, vec![false; n]);
+    }
+    if let Some(MetaValue::Ints(flags)) = pattern {
+        return (
+            window,
+            (0..n)
+                .map(|i| flags.get(i).is_some_and(|&f| f != 0))
+                .collect(),
+        );
+    }
+    let dense_first = default.is_some_and(|(_, _, d)| d);
+    let Some(period) = pattern
+        .and_then(MetaValue::as_u64)
+        .or(default.map(|(_, p, _)| u64::from(p)))
+    else {
+        // A window with no pattern and no known default: assume full
+        // attention everywhere, which errs on the safe side.
+        return (window, vec![false; n]);
+    };
+    let flags = (0..n as u64)
+        .map(|i| match period {
+            0 => true,
+            p if dense_first => i % p != 0,
+            p => i % p < p - 1,
+        })
+        .collect();
+    (window, flags)
 }
 
 fn missing(key: &str) -> GgufError {
@@ -331,15 +390,11 @@ fn is_routed_expert(tensor: &str) -> bool {
 /// `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` → `UD-Q6_K_XL`.
 pub fn quant_label_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let mut stem = name.strip_suffix(".gguf")?;
     // Drop a shard suffix such as "-00001-of-00002".
-    if let Some((rest, total)) = stem.rsplit_once("-of-")
-        && total.chars().all(|c| c.is_ascii_digit())
-        && let Some((prefix, index)) = rest.rsplit_once('-')
-        && index.chars().all(|c| c.is_ascii_digit())
-    {
-        stem = prefix;
-    }
+    let stem = match reader::split_shard_name(name) {
+        Some((prefix, _, _)) => prefix,
+        None => name.strip_suffix(".gguf")?,
+    };
     let parts: Vec<&str> = stem.split('-').collect();
     let looks_like_quant = |p: &str| {
         let p = p.to_ascii_uppercase();
@@ -444,6 +499,55 @@ mod tests {
             meta.blocks[5],
             BlockMemory::Attention { kv_heads: 4 },
             "every 6th block is global"
+        );
+    }
+
+    /// Real Gemma 3, gpt-oss and Qwen3-Next files carry a window size but no
+    /// pattern or interval: llama.cpp supplies those in code.
+    #[test]
+    fn architecture_defaults_fill_in_missing_layout_keys() {
+        let layout = |arch: &str, n: u32, window: Option<u32>| -> Vec<char> {
+            let mut b = HeaderBuilder::default()
+                .str("general.architecture", arch)
+                .u32(&format!("{arch}.block_count"), n)
+                .u32(&format!("{arch}.attention.head_count_kv"), 4);
+            if let Some(w) = window {
+                b = b.u32(&format!("{arch}.attention.sliding_window"), w);
+            }
+            let meta =
+                ModelMetadata::from_gguf(&reader::parse(b.build().as_slice()).unwrap()).unwrap();
+            meta.blocks
+                .iter()
+                .map(|b| match b {
+                    BlockMemory::Attention { .. } => 'F',
+                    BlockMemory::SlidingWindow { .. } => 's',
+                    BlockMemory::Recurrent => 'r',
+                })
+                .collect()
+        };
+        let s = |text: &str| text.chars().collect::<Vec<_>>();
+        assert_eq!(layout("gemma3", 12, Some(1024)), s("sssssFsssssF"));
+        assert_eq!(
+            layout("gemma3", 6, None),
+            s("FFFFFF"),
+            "no window: global attention"
+        );
+        assert_eq!(layout("gpt-oss", 4, Some(128)), s("sFsF"));
+        assert_eq!(
+            layout("gemma2", 4, None),
+            s("sFsF"),
+            "Gemma 2's window defaults to 4096"
+        );
+        assert_eq!(
+            layout("smallthinker", 8, Some(4096)),
+            s("FsssFsss"),
+            "full attention first"
+        );
+        assert_eq!(layout("qwen3next", 8, None), s("rrrFrrrF"));
+        assert_eq!(
+            layout("llama", 4, Some(4096)),
+            s("FFFF"),
+            "unknown pattern: assume full"
         );
     }
 

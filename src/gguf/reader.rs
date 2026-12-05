@@ -224,13 +224,27 @@ pub fn parse<R: Read>(reader: R) -> Result<GgufFile, GgufError> {
         let key = r.string()?;
         let value_type = r.u32()?;
         let value = r.value(value_type)?;
+        // llama.cpp rejects a file that repeats a key, so we do too, rather
+        // than silently keeping one of the values.
+        if metadata.contains_key(&key) {
+            return Err(GgufError::Malformed(format!(
+                "duplicate metadata key {key}"
+            )));
+        }
         metadata.insert(key, value);
     }
 
-    // `tensor_count` is bounded above, so this allocation is bounded too.
-    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    // The count comes from the file, so reserve only a modest amount up
+    // front; the vector grows if the file really has more tensors.
+    let mut tensors = Vec::with_capacity(tensor_count.min(4096) as usize);
+    let mut names = std::collections::HashSet::new();
     for _ in 0..tensor_count {
         let name = r.string()?;
+        if !names.insert(name.clone()) {
+            return Err(GgufError::Malformed(format!(
+                "duplicate tensor name {name}"
+            )));
+        }
         let n_dims = r.u32()?;
         if n_dims == 0 || n_dims > MAX_DIMS {
             return Err(GgufError::Malformed(format!(
@@ -302,40 +316,70 @@ pub fn read_model(path: &Path) -> Result<GgufModel> {
         vec![path.to_path_buf()]
     };
 
-    let mut header = None;
-    let mut tensors = Vec::new();
+    let mut headers = Vec::with_capacity(shards.len());
     let mut file_bytes = 0;
     for shard in &shards {
-        let file = if shard == path {
+        headers.push(if shard == path {
             first.clone()
         } else {
             read_file(shard)?
-        };
+        });
         file_bytes += std::fs::metadata(shard)
             .with_context(|| format!("reading size of {}", shard.display()))?
             .len();
-        tensors.extend(file.tensors.iter().cloned());
-        if file.get_u64("split.no").unwrap_or(0) == 0 {
-            header = Some(file);
-        }
     }
+    GgufModel::assemble(shards, headers, file_bytes)
+}
 
-    Ok(GgufModel {
-        header: header.unwrap_or(first),
-        shards,
-        tensors,
-        file_bytes,
-    })
+impl GgufModel {
+    /// Combines the headers of every shard of one model. `shards` names them
+    /// (local paths, or repository paths for a remote model) in the same
+    /// order as `headers`.
+    pub fn assemble(shards: Vec<PathBuf>, headers: Vec<GgufFile>, file_bytes: u64) -> Result<Self> {
+        let expected = headers
+            .first()
+            .and_then(|h| h.get_u64("split.count"))
+            .unwrap_or(1);
+        if headers.len() as u64 != expected {
+            anyhow::bail!("model has {} of its {expected} shards", headers.len());
+        }
+        let tensors = headers
+            .iter()
+            .flat_map(|h| h.tensors.iter().cloned())
+            .collect();
+        // The first shard (split.no = 0) carries the model metadata.
+        let header = headers
+            .iter()
+            .find(|h| h.get_u64("split.no").unwrap_or(0) == 0)
+            .unwrap_or(&headers[0])
+            .clone();
+        Ok(Self {
+            shards,
+            header,
+            tensors,
+            file_bytes,
+        })
+    }
+}
+
+/// Splits a shard file name into its parts:
+/// `Model-00002-of-00003.gguf` → `("Model", 2, 3)`. Returns `None` for a
+/// name without the shard suffix.
+pub fn split_shard_name(name: &str) -> Option<(&str, u64, u64)> {
+    let stem = name.strip_suffix(".gguf")?;
+    let (rest, total) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = rest.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(index) || !digits(total) {
+        return None;
+    }
+    Some((prefix, index.parse().ok()?, total.parse().ok()?))
 }
 
 /// `dir/Model-00002-of-00003.gguf` → all three shard paths.
 fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".gguf")?;
-    // Expect "-NNNNN-of-MMMMM" at the end of the stem.
-    let (rest, total) = stem.rsplit_once("-of-")?;
-    let (prefix, _index) = rest.rsplit_once('-')?;
-    if total.parse::<u64>().ok()? != count {
+    let (prefix, _, total) = split_shard_name(path.file_name()?.to_str()?)?;
+    if total != count {
         return None;
     }
     let dir = path.parent().unwrap_or(Path::new(""));
@@ -635,6 +679,35 @@ pub(crate) mod tests {
             parse(&full[..full.len() - 2]),
             Err(GgufError::Malformed(_))
         ));
+
+        // The 37-byte file from candle issue #3533: one tensor claiming
+        // 2^32 − 1 dimensions. It must fail before allocating them.
+        let mut dims = b"GGUF".to_vec();
+        dims.extend(3u32.to_le_bytes());
+        dims.extend(1u64.to_le_bytes());
+        dims.extend(0u64.to_le_bytes());
+        dims.extend(1u64.to_le_bytes());
+        dims.push(b't');
+        dims.extend(u32::MAX.to_le_bytes());
+        assert!(matches!(
+            parse(dims.as_slice()),
+            Err(GgufError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicates_like_llama_cpp() {
+        let keys = HeaderBuilder::default().u32("a", 1).u32("a", 2).build();
+        assert!(
+            matches!(parse(keys.as_slice()), Err(GgufError::Malformed(m)) if m.contains("duplicate"))
+        );
+        let tensors = HeaderBuilder::default()
+            .tensor("t", &[32], 0)
+            .tensor("t", &[32], 0)
+            .build();
+        assert!(
+            matches!(parse(tensors.as_slice()), Err(GgufError::Malformed(m)) if m.contains("duplicate"))
+        );
     }
 
     #[test]

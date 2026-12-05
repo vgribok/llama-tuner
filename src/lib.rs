@@ -7,8 +7,12 @@
 //! dead code while `main.rs` only uses a few of them.)
 
 pub mod bench;
+pub mod download;
 pub mod emitter;
 pub mod gguf;
 pub mod github;
 pub mod hardware;
+pub mod hf;
+pub mod paths;
 pub mod solver;
+pub mod validate;

@@ -6,10 +6,25 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+indicatif = "0.18.6"
+inquire = "0.9.5"
+# TLS backend is chosen per OS below; these features are shared.
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "http2", "system-proxy"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+sha2 = "0.11.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
+tar = "0.4.46"
 thiserror = "2.0.21"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Foundation"] }
+# SChannel, the TLS stack built into Windows: no OpenSSL, no C toolchain at
+# build time (rustls' aws-lc-rs needs clang-cl on ARM64), patched by Windows Update.
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
+
+[target."cfg(not(windows))".dependencies]
+# rustls with the OS certificate store (rustls-platform-verifier).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }

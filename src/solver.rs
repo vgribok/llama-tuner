@@ -1,35 +1,79 @@
 //! Memory solver: picks a quantization and the `llama-server` flags that
 //! place it in memory.
 //!
-//! The solver is pure (no I/O), so every rule is covered by unit tests. It
-//! takes the hardware, the model, the user's preferences and the flags the
-//! benchmark sweep chose, then works through four steps:
+//! The solver is pure (no I/O), so every rule is unit-tested. Its inputs are
+//! the hardware profile, the GGUF figures of each available quant, the user's
+//! preferences, and the flags the benchmark sweep chose. It works in four steps:
 //!
-//! 1. **Budget.** Each GPU can use its total VRAM minus a desktop reserve if
-//!    it drives a monitor. System RAM is total minus the headroom preset. On
-//!    Apple Silicon, CPU and GPU share one pool, so it is never counted twice.
-//! 2. **Candidates.** Quantizations in the user's quality tier, then in
-//!    lighter tiers, largest file first. Within a tier, bigger means more
-//!    bits per weight, which means higher quality.
-//! 3. **Placement.** For each candidate, stop as soon as the GPU share fits:
-//!    everything on GPU → `per_layer_token_embd` to CPU → MoE experts of the
-//!    top blocks to CPU → whole blocks to CPU (`-ngl`). The first candidate
-//!    whose CPU share also fits in RAM wins.
-//! 4. **Flags.** Tensor split, thread count, and mmap/lazy loading.
+//! 1. **Budget** ([`memory_budget`]). Each GPU may use what is free now minus
+//!    a margin. A GPU that drives monitors also keeps a desktop allowance free.
+//!    RAM keeps the headroom preset free, and never less than 4 GiB for the OS.
+//!    Apple Silicon has one shared pool, so it is counted once.
+//! 2. **Candidates.** Each quant gets a tier from its bits per weight (BPW).
+//!    The user's tier is tried first, best BPW first; lighter tiers follow.
+//! 3. **Placement.** llama.cpp assigns whole layers to devices in order: the
+//!    first `L` blocks to the CPU, then a contiguous run on each GPU, with the
+//!    output layer on the last GPU used. The solver tries, in order: everything
+//!    on GPUs; the routed MoE experts of more and more blocks moved to RAM
+//!    (`-ot`); then whole blocks moved to the CPU (`-ngl`). Each GPU is checked
+//!    against its own budget, and the fastest GPU is filled first.
+//! 4. **Flags.** Layer counts for `--tensor-split`, `--fit-target` margins,
+//!    threads, and mmap/lazy loading.
+//!
+//! These are estimates made before download. Once the model is on disk,
+//! llama.cpp's own fitter (`--fit`, on by default) measures exactly, and
+//! [`LaunchPlan::fit_target_mib`] hands it our per-GPU margins.
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::gguf::{ModelMetadata, WeightBreakdown};
-use crate::hardware::{Arch, Backend, GIB, HardwareProfile, Os, fmt_gib};
+use crate::gguf::{BlockMemory, ModelMetadata, WeightBreakdown};
+use crate::hardware::{Arch, Backend, GIB, HardwareProfile, MIB, Os, fmt_gib};
 
-/// Per-GPU allowance for the driver context and llama.cpp's compute buffers,
-/// which are neither weights nor KV cache. It is a conservative estimate; the
-/// 128-token validation run is the real check.
-pub const GPU_OVERHEAD_BYTES: u64 = GIB;
+// ---------------------------------------------------------------------------
+// Constants: each one mirrors a llama.cpp default or is a stated safety choice
+// ---------------------------------------------------------------------------
 
-/// The `-ot` rule that keeps per-layer token embeddings in system RAM.
+/// RAM always left to the OS, whatever the headroom preset says.
+pub const OS_RAM_FLOOR_BYTES: u64 = 4 * GIB;
+
+/// VRAM kept free above current usage on every GPU, for the driver context
+/// and estimate error. Equals llama.cpp's default `--fit-target` (1024 MiB).
+pub const GPU_MARGIN_BYTES: u64 = GIB;
+
+/// Compute scratch per device that runs part of the model. Measured compute
+/// buffers with flash attention and the default micro-batch are 0.2–0.5 GiB;
+/// the logits buffer is counted separately.
+pub const COMPUTE_SCRATCH_BYTES: u64 = 512 * MIB;
+
+/// llama.cpp's default micro-batch (`-ub`). The logits buffer holds one f32
+/// row of `vocab_size` values per micro-batch token.
+pub const UBATCH_TOKENS: u64 = 512;
+
+/// `llama-server` slots with the default `-np auto`. With the default unified
+/// KV cache, `-c` is shared by all slots, but each slot keeps its own
+/// recurrent state and sliding window.
+pub const SERVER_SLOTS: u64 = 4;
+
+/// With `--lazy-mode auto` (the default), llama.cpp reads CPU tensors larger
+/// than this from disk on demand instead of loading them into RAM.
+pub const LAZY_TENSOR_BYTES: u64 = 4 * GIB;
+
+/// Above Q8_0's 8.5 bits per weight, quality no longer improves measurably.
+/// F16 and BF16 score the same as Q8_0, so the smaller file wins.
+const MAX_USEFUL_BPW: f64 = 8.5;
+
+/// Keeps per-layer token embeddings (Engram / PLE tables) in system RAM.
+///
+/// Current llama.cpp always keeps input-layer tensors on the CPU, so this rule
+/// changes nothing. AGENTS.md asks for it whenever the model exceeds VRAM, and
+/// it documents the intent in the generated script.
 pub const PLE_TO_CPU: &str = "per_layer_token_embd=CPU";
+
+/// llama.cpp's own pattern for routed-expert tensors (`LLM_FFN_EXPS_REGEX`).
+const EXPERT_TENSOR_REGEX: &str = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
 // ---------------------------------------------------------------------------
 // User-facing knobs
@@ -49,31 +93,38 @@ impl Headroom {
     ///
     /// The presets (8 / 24 / 32 GiB) are sized for large desktops, so each is
     /// capped at a share of total RAM (1/8, 1/4, 1/2). Without the cap,
-    /// "Balanced" would leave a 32 GiB laptop just 8 GiB for the model.
+    /// "Balanced" would leave a 32 GiB laptop only 8 GiB for the model. The
+    /// result never drops below [`OS_RAM_FLOOR_BYTES`].
     pub fn ram_reserve_bytes(self, total_ram: u64) -> u64 {
         let (preset, cap) = match self {
             Self::Aggressive => (8 * GIB, total_ram / 8),
             Self::Balanced => (24 * GIB, total_ram / 4),
             Self::Light => (32 * GIB, total_ram / 2),
         };
-        preset.min(cap)
+        preset.min(cap).max(OS_RAM_FLOOR_BYTES).min(total_ram)
     }
 
-    /// VRAM kept free on a GPU that drives monitors, for the desktop
-    /// compositor and GPU-accelerated apps. Balanced uses 4 GiB, the top of
-    /// the 2–4 GB range in the requirements, because a 4K HDR desktop alone
-    /// can take 2–3 GiB.
-    pub fn display_vram_reserve_bytes(self, gpu_total: u64) -> u64 {
-        let reserve = match self {
-            Self::Aggressive => GIB,
-            Self::Balanced => 4 * GIB,
-            Self::Light => gpu_total / 2,
-        };
-        reserve.min(gpu_total)
+    /// `(allowance, growth)` for a GPU that drives monitors.
+    ///
+    /// The allowance is the least VRAM the desktop keeps, whatever it uses
+    /// now. Growth is room above current use, because opening a browser or
+    /// a video adds to it. The reserve is the larger of the allowance and
+    /// current use plus growth. Balanced uses the top of the requirements'
+    /// 2–4 GB range because a 4K HDR desktop alone can take 2–3 GiB.
+    pub fn display_vram(self, gpu_total: u64) -> (u64, u64) {
+        match self {
+            Self::Aggressive => (GIB, GIB),
+            Self::Balanced => (4 * GIB, 2 * GIB),
+            Self::Light => (gpu_total / 2, 2 * GIB),
+        }
     }
 }
 
 /// Quality-versus-footprint preference (Requirements §4.3).
+///
+/// Tiers are bands of bits per weight in the repeating blocks, so any repo's
+/// naming works: Max Quality holds Q5–Q8 (≥ 5.25), Balanced holds the Q4 and
+/// IQ4 family (≥ 4.0), and Max Speed holds everything smaller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityPriority {
     MaxQuality,
@@ -83,28 +134,13 @@ pub enum QualityPriority {
 }
 
 impl QualityPriority {
-    /// Quant labels in this tier. The first three come from the requirements.
-    /// The rest are near neighbours, so a repo missing those exact names
-    /// still yields candidates.
-    pub fn quant_labels(self) -> &'static [&'static str] {
-        match self {
-            Self::MaxQuality => &[
-                "Q8_0",
-                "UD-Q6_K_XL",
-                "Q6_K",
-                "UD-Q8_K_XL",
-                "Q5_K_M",
-                "UD-Q5_K_XL",
-            ],
-            Self::Balanced => &[
-                "UD-Q4_K_XL",
-                "Q4_K_M",
-                "UD-IQ4_XS",
-                "IQ4_XS",
-                "IQ4_NL",
-                "Q4_K_S",
-            ],
-            Self::MaxSpeed => &["UD-IQ3_XXS", "IQ3_M", "IQ3_XXS", "UD-Q3_K_XL", "Q3_K_M"],
+    pub fn for_bits_per_weight(bpw: f64) -> Self {
+        if bpw >= 5.25 {
+            Self::MaxQuality
+        } else if bpw >= 4.0 {
+            Self::Balanced
+        } else {
+            Self::MaxSpeed
         }
     }
 
@@ -137,13 +173,13 @@ impl KvCacheType {
         }
     }
 
-    /// Bytes needed to store `elements` K or V values. The quantized types
+    /// Bytes needed to store `elements` cached values. The quantized types
     /// pack each block of 32 values into 34 (q8_0) or 18 (q4_0) bytes.
     pub fn bytes_for(self, elements: u64) -> u64 {
         match self {
             Self::F16 => elements * 2,
-            Self::Q8_0 => elements / 32 * 34,
-            Self::Q4_0 => elements / 32 * 18,
+            Self::Q8_0 => elements.div_ceil(32) * 34,
+            Self::Q4_0 => elements.div_ceil(32) * 18,
         }
     }
 }
@@ -154,8 +190,11 @@ pub struct Preferences {
     pub priority: QualityPriority,
     /// Requested context window in tokens (32K … 512K).
     pub context_tokens: u32,
-    /// Replaces the headroom preset's display reserve on display-attached GPUs.
+    /// Replaces the headroom preset's allowance on display-attached GPUs.
     pub display_vram_reserve_override: Option<u64>,
+    /// Use the model's MTP layers for speculative decoding (the "Coding &
+    /// Agents" workload). Ignored if the model has none.
+    pub mtp: bool,
 }
 
 impl Default for Preferences {
@@ -165,6 +204,7 @@ impl Default for Preferences {
             priority: QualityPriority::default(),
             context_tokens: 32_768,
             display_vram_reserve_override: None,
+            mtp: false,
         }
     }
 }
@@ -212,16 +252,29 @@ pub struct ModelCandidate {
 // Output
 // ---------------------------------------------------------------------------
 
-/// Memory figures behind a [`LaunchPlan`], for display and sanity checks.
+/// Planned use of one GPU, for display and sanity checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceEstimate {
+    pub name: String,
+    /// llama.cpp layers on this GPU (its entry in `--tensor-split`).
+    pub layers: u32,
+    pub planned_bytes: u64,
+    pub usable_bytes: u64,
+}
+
+/// Memory figures behind a [`LaunchPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MemoryEstimate {
-    pub weights_gpu_bytes: u64,
-    pub weights_cpu_bytes: u64,
-    pub kv_cache_bytes: u64,
-    pub kv_cache_gpu_bytes: u64,
-    /// VRAM the placement was allowed to use, after reserves and overhead.
-    pub gpu_budget_bytes: u64,
-    pub ram_budget_bytes: u64,
+    pub devices: Vec<DeviceEstimate>,
+    /// Resident system RAM: CPU-side weights, caches and compute buffers.
+    pub host_bytes: u64,
+    pub host_usable_bytes: u64,
+    /// KV cache plus recurrent state, all blocks.
+    pub cache_bytes: u64,
+    pub cache_on_gpu_bytes: u64,
+    /// The per-layer embedding table is read from disk on demand, so it is
+    /// not in `host_bytes`.
+    pub ple_on_disk: bool,
 }
 
 /// The solver's answer: which quant to download and how to place it.
@@ -229,22 +282,30 @@ pub struct MemoryEstimate {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LaunchPlan {
     pub quant: String,
+    pub bits_per_weight: f64,
+    pub tier: QualityPriority,
     pub backend: Backend,
     /// Context window after clamping to the model's trained maximum (`-c`).
     pub context_tokens: u32,
-    /// `-ngl`. `block_count + 1` means every block plus the output layer.
+    /// `-ngl`. llama.cpp counts the output layer and any MTP blocks as layers,
+    /// so "everything" is `block_count + mtp_block_count + 1`.
     pub gpu_layers: u32,
-    /// `--tensor-split` proportions, one per backend GPU in device order.
-    /// `None` with fewer than two GPUs.
-    pub tensor_split: Option<Vec<f64>>,
-    /// `-ot` rules, in the order they were applied.
+    /// `--tensor-split` as llama.cpp layer counts, one per backend GPU in
+    /// device order. `None` with fewer than two GPUs.
+    pub tensor_split: Option<Vec<u32>>,
+    /// `-ot` rules.
     pub tensor_overrides: Vec<String>,
+    /// `--fit-target` margins, one per backend GPU, for when llama.cpp's
+    /// fitter places the model itself.
+    pub fit_target_mib: Vec<u64>,
     pub threads: u32,
     pub flash_attn: bool,
     pub kv_cache_type: KvCacheType,
-    /// Load with mmap and lazy paging, because the CPU-resident weights
-    /// exceed 70% of physical RAM.
+    /// `--load-mode mmap --lazy-mode on`: the weights in RAM exceed 70% of
+    /// physical memory.
     pub mmap_lazy_load: bool,
+    /// Speculative decoding with the model's MTP layers.
+    pub mtp: bool,
     pub memory: MemoryEstimate,
     /// Plain-language explanations of non-obvious choices, for the user.
     pub notes: Vec<String>,
@@ -256,7 +317,7 @@ pub enum SolverError {
     InvalidModel(String),
 
     #[error(
-        "none of the available quantizations ({available}) belong to the {priority:?} tier or a lighter one"
+        "none of the available quantizations ({available}) are in the {priority:?} tier or a lighter one"
     )]
     NoMatchingQuant {
         priority: QualityPriority,
@@ -264,7 +325,7 @@ pub enum SolverError {
     },
 
     #[error(
-        "no quantization fits: the smallest candidate, {quant}, needs about {} for weights and KV cache, but only {} is usable",
+        "no quantization fits: the smallest candidate, {quant}, needs about {} for weights and cache, but only {} is usable",
         fmt_gib(*.needed_bytes),
         fmt_gib(*.available_bytes)
     )]
@@ -280,88 +341,100 @@ pub enum SolverError {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GpuBudget {
+pub struct DeviceBudget {
     /// Position in `HardwareProfile::gpus`.
     pub gpu_index: usize,
     pub name: String,
-    /// Desktop reserve subtracted from this GPU (0 if it drives no monitor).
-    pub display_reserve_bytes: u64,
-    /// What llama.cpp may use: total minus the display reserve. For unified
-    /// memory, also capped by the shared RAM budget.
-    pub usable_bytes: u64,
     pub bandwidth_gbps: Option<u32>,
+    pub drives_display: bool,
+    /// VRAM in use when the hardware was probed (desktop, other apps).
+    pub in_use_bytes: u64,
+    /// VRAM llama.cpp must leave alone, including what is in use now.
+    pub reserve_bytes: u64,
+    pub usable_bytes: u64,
+}
+
+impl DeviceBudget {
+    /// llama.cpp's fitter measures free memory at launch, so its margin is
+    /// the reserve minus what was already in use.
+    pub fn fit_target_bytes(&self) -> u64 {
+        self.reserve_bytes - self.in_use_bytes
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MemoryBudget {
-    /// GPUs the backend can drive, in device order. `--tensor-split` has one
-    /// entry per element.
-    pub gpus: Vec<GpuBudget>,
-    /// RAM left after the headroom reserve. With unified memory this is the
-    /// whole shared pool, GPU share included.
+    /// GPUs the backend can drive, in llama.cpp device order.
+    pub devices: Vec<DeviceBudget>,
+    pub ram_total_bytes: u64,
+    pub ram_reserve_bytes: u64,
+    /// RAM left after the reserve. With unified memory this is the whole
+    /// shared pool, GPU share included.
     pub ram_usable_bytes: u64,
     pub unified_memory: bool,
 }
 
 pub fn memory_budget(hw: &HardwareProfile, backend: Backend, prefs: &Preferences) -> MemoryBudget {
-    let total_ram = hw.memory.total_bytes;
-    let ram_usable_bytes = total_ram - prefs.headroom.ram_reserve_bytes(total_ram);
+    let ram_total_bytes = hw.memory.total_bytes;
+    let ram_reserve_bytes = prefs.headroom.ram_reserve_bytes(ram_total_bytes);
+    let ram_usable_bytes = ram_total_bytes - ram_reserve_bytes;
 
-    let gpus: Vec<GpuBudget> = hw
+    let devices: Vec<DeviceBudget> = hw
         .gpus
         .iter()
         .enumerate()
         .filter(|(_, gpu)| backend.can_use(gpu))
         .map(|(gpu_index, gpu)| {
-            // Unified memory: the RAM headroom already covers the desktop.
-            let display_reserve_bytes = if gpu.drives_display && !gpu.unified_memory {
-                prefs
-                    .display_vram_reserve_override
-                    .unwrap_or_else(|| {
-                        prefs
-                            .headroom
-                            .display_vram_reserve_bytes(gpu.vram_total_bytes)
-                    })
-                    .min(gpu.vram_total_bytes)
+            let total = gpu.vram_total_bytes;
+            let (in_use_bytes, reserve_bytes) = if gpu.unified_memory {
+                // One pool: the RAM headroom already covers the desktop.
+                // `total` is Metal's working-set limit; stay a margin below
+                // it, and never plan past the RAM budget.
+                let usable = total.saturating_sub(GPU_MARGIN_BYTES).min(ram_usable_bytes);
+                (0, total - usable)
             } else {
-                0
+                let in_use = gpu
+                    .vram_free_bytes
+                    .map_or(0, |free| total.saturating_sub(free));
+                let (allowance, growth) = if gpu.drives_display {
+                    let (allowance, growth) = prefs.headroom.display_vram(total);
+                    (
+                        prefs.display_vram_reserve_override.unwrap_or(allowance),
+                        growth,
+                    )
+                } else {
+                    (0, GPU_MARGIN_BYTES)
+                };
+                (in_use, allowance.max(in_use + growth).min(total))
             };
-            let mut usable_bytes = gpu.vram_total_bytes - display_reserve_bytes;
-            if gpu.unified_memory {
-                usable_bytes = usable_bytes.min(ram_usable_bytes);
-            }
-            GpuBudget {
+            DeviceBudget {
                 gpu_index,
                 name: gpu.name.clone(),
-                display_reserve_bytes,
-                usable_bytes,
                 bandwidth_gbps: gpu.bandwidth_gbps,
+                drives_display: gpu.drives_display && !gpu.unified_memory,
+                in_use_bytes,
+                reserve_bytes,
+                usable_bytes: total - reserve_bytes,
             }
         })
         .collect();
 
     MemoryBudget {
-        unified_memory: gpus.iter().any(|g| hw.gpus[g.gpu_index].unified_memory),
-        gpus,
+        unified_memory: devices.iter().any(|d| hw.gpus[d.gpu_index].unified_memory),
+        devices,
+        ram_total_bytes,
+        ram_reserve_bytes,
         ram_usable_bytes,
     }
 }
 
 impl MemoryBudget {
-    /// Whether the CPU-resident share of `placement` fits in RAM. The GPU
-    /// share always fits, because [`place`] only stops once it does.
-    fn fits(&self, placement: &Placement) -> bool {
+    fn fits(&self, p: &Placement) -> bool {
         if self.unified_memory {
-            // One shared pool: the GPU share, its overhead and the CPU share
-            // all come out of the same RAM.
-            let overhead = if placement.gpu_bytes() > 0 {
-                GPU_OVERHEAD_BYTES
-            } else {
-                0
-            };
-            placement.gpu_bytes() + overhead + placement.cpu_bytes() <= self.ram_usable_bytes
+            // GPU and CPU shares come out of the same RAM.
+            p.device_bytes.iter().sum::<u64>() + p.host.bytes <= self.ram_usable_bytes
         } else {
-            placement.cpu_bytes() <= self.ram_usable_bytes
+            p.host.bytes <= self.ram_usable_bytes
         }
     }
 
@@ -370,209 +443,326 @@ impl MemoryBudget {
         if self.unified_memory {
             self.ram_usable_bytes
         } else {
-            self.ram_usable_bytes + self.gpus.iter().map(|g| g.usable_bytes).sum::<u64>()
+            self.ram_usable_bytes + self.devices.iter().map(|d| d.usable_bytes).sum::<u64>()
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// KV cache
+// Cache sizes
 // ---------------------------------------------------------------------------
 
-/// KV cache bytes for each block at `context_tokens`.
-///
-/// Per block: `kv_heads × (key_length + value_length) × context` elements.
-/// Recurrent blocks of hybrid models have 0 KV heads, so they cost nothing.
-pub fn kv_cache_bytes_per_layer(
-    meta: &ModelMetadata,
-    context_tokens: u32,
-    kv_type: KvCacheType,
-) -> Vec<u64> {
-    let dims_per_head = u64::from(meta.key_length + meta.value_length);
-    meta.kv_heads_per_layer
+/// Cache bytes for each main block at `context_tokens`: a KV cache for
+/// attention blocks, a fixed recurrent state for linear-attention blocks.
+pub fn block_cache_bytes(meta: &ModelMetadata, context_tokens: u32, kv: KvCacheType) -> Vec<u64> {
+    let ctx = u64::from(context_tokens);
+    meta.blocks
         .iter()
-        .map(|&heads| {
-            kv_type.bytes_for(u64::from(heads) * dims_per_head * u64::from(context_tokens))
+        .map(|block| match *block {
+            BlockMemory::Attention { kv_heads } => attention_cache_bytes(meta, kv_heads, ctx, kv),
+            BlockMemory::SlidingWindow { kv_heads, window } => {
+                // llama.cpp sizes a sliding-window cache to one window per
+                // slot plus a micro-batch, rounded up to 256 cells.
+                let cells =
+                    (u64::from(window) * SERVER_SLOTS + UBATCH_TOKENS).next_multiple_of(256);
+                attention_cache_bytes(meta, kv_heads, cells.min(ctx), kv)
+            }
+            // Recurrent state is f32, one copy per slot.
+            BlockMemory::Recurrent => meta.recurrent_state_elements * 4 * SERVER_SLOTS,
         })
         .collect()
 }
 
-pub fn kv_cache_bytes(meta: &ModelMetadata, context_tokens: u32, kv_type: KvCacheType) -> u64 {
-    kv_cache_bytes_per_layer(meta, context_tokens, kv_type)
-        .iter()
-        .sum()
+fn attention_cache_bytes(meta: &ModelMetadata, kv_heads: u32, cells: u64, kv: KvCacheType) -> u64 {
+    let row = if meta.mla_cache_length > 0 {
+        // MLA caches one compressed row per token instead of K and V per head.
+        u64::from(meta.mla_cache_length)
+    } else {
+        u64::from(kv_heads) * u64::from(meta.key_length + meta.value_length)
+    };
+    kv.bytes_for(row * cells) + kv.bytes_for(u64::from(meta.indexer_key_length) * cells)
+}
+
+/// The MTP draft context keeps its own cache: one attention layer per MTP block.
+fn mtp_cache_bytes(meta: &ModelMetadata, context_tokens: u32, kv: KvCacheType) -> u64 {
+    let kv_heads =
+        meta.blocks
+            .iter()
+            .rev()
+            .find_map(|block| match *block {
+                BlockMemory::Attention { kv_heads }
+                | BlockMemory::SlidingWindow { kv_heads, .. } => Some(kv_heads),
+                BlockMemory::Recurrent => None,
+            })
+            .unwrap_or(0);
+    u64::from(meta.mtp_block_count)
+        * attention_cache_bytes(meta, kv_heads, u64::from(context_tokens), kv)
 }
 
 // ---------------------------------------------------------------------------
 // Step 3: placement
 // ---------------------------------------------------------------------------
 
-/// Where one quantized model's bytes end up, before the RAM check.
-#[derive(Debug, Clone)]
+/// One quant's memory needs at the chosen context, in the units llama.cpp
+/// places. The `'a` lifetime says the struct borrows its slices and cannot
+/// outlive them; no copies are made.
+struct Footprint<'a> {
+    weights: &'a WeightBreakdown,
+    /// Per main block.
+    cache: &'a [u64],
+    /// The output layer: output weights, plus MTP weights if MTP is on.
+    output_weights: u64,
+    /// MTP draft cache (0 if MTP is off).
+    output_cache: u64,
+    /// Logits buffers: the main context, plus the draft context with MTP.
+    logits: u64,
+}
+
+impl Footprint<'_> {
+    fn new<'a>(
+        meta: &ModelMetadata,
+        weights: &'a WeightBreakdown,
+        cache: &'a [u64],
+        mtp_cache: Option<u64>,
+    ) -> Footprint<'a> {
+        let logits = u64::from(meta.vocab_size) * UBATCH_TOKENS * 4;
+        let mtp = mtp_cache.is_some();
+        Footprint {
+            weights,
+            cache,
+            output_weights: weights.output_bytes + if mtp { weights.mtp_bytes } else { 0 },
+            output_cache: mtp_cache.unwrap_or(0),
+            logits: if mtp { 2 * logits } else { logits },
+        }
+    }
+
+    /// Bytes a block puts on its GPU. A light block has its routed experts in RAM.
+    fn block_on_gpu(&self, b: usize, light: bool) -> u64 {
+        let experts = if light {
+            0
+        } else {
+            self.weights.block_expert_bytes[b]
+        };
+        self.weights.block_dense_bytes[b] + experts + self.cache[b]
+    }
+
+    fn output_on_gpu(&self) -> u64 {
+        self.output_weights + self.output_cache + self.logits
+    }
+
+    fn cache_bytes(&self) -> u64 {
+        self.cache.iter().sum::<u64>() + self.output_cache
+    }
+
+    /// System RAM used when blocks `[0, cpu_blocks)` and the experts of
+    /// `light` run on the CPU.
+    fn host(
+        &self,
+        cpu_blocks: usize,
+        light: &Range<usize>,
+        output_on_cpu: bool,
+        total_ram: u64,
+    ) -> HostUse {
+        let w = self.weights;
+        let ple = w.per_layer_token_embd_bytes;
+        // The input layer always stays on the CPU.
+        let mut weights = w.token_embd_bytes + ple;
+        let mut cache = 0;
+        let mut compute = 0;
+        for b in 0..cpu_blocks {
+            weights += w.block_dense_bytes[b] + w.block_expert_bytes[b];
+            cache += self.cache[b];
+        }
+        // A `Range` is an iterator, and iterating consumes it, so iterate a
+        // clone instead of moving out of the borrowed one.
+        for b in light.clone() {
+            weights += w.block_expert_bytes[b];
+        }
+        if output_on_cpu {
+            weights += self.output_weights;
+            cache += self.output_cache;
+            compute += self.logits;
+        }
+        if cpu_blocks > 0 || !light.is_empty() || output_on_cpu {
+            compute += COMPUTE_SCRATCH_BYTES;
+        }
+
+        let mmap_lazy = weights.saturating_mul(10) > total_ram.saturating_mul(7);
+        let ple_lazy = ple > 0 && (mmap_lazy || ple > LAZY_TENSOR_BYTES);
+        let resident = if ple_lazy { weights - ple } else { weights };
+        HostUse {
+            bytes: resident + cache + compute,
+            mmap_lazy,
+            ple_lazy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostUse {
+    /// Resident RAM.
+    bytes: u64,
+    /// Weights in RAM (counting a lazy PLE table) exceed 70% of physical RAM.
+    mmap_lazy: bool,
+    /// The PLE table is read from disk on demand and costs no resident RAM.
+    ple_lazy: bool,
+}
+
+/// Where one quant's layers go.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Placement {
+    /// Main blocks `[0, cpu_blocks)` run entirely on the CPU.
+    cpu_blocks: usize,
+    /// GPU blocks whose routed experts run on the CPU.
+    light: Range<usize>,
+    /// llama.cpp layers per backend GPU. The output layer, and any MTP
+    /// blocks, are counted on the last GPU used.
+    device_layers: Vec<u32>,
+    device_bytes: Vec<u64>,
     gpu_layers: u32,
-    overrides: Vec<String>,
-    weights_gpu: u64,
-    weights_cpu: u64,
-    kv_gpu: u64,
-    kv_cpu: u64,
-    /// First block whose MoE experts moved to RAM; every block above it moved too.
-    experts_on_cpu_from: Option<u32>,
+    host: HostUse,
+    cache_on_gpu: u64,
 }
 
 impl Placement {
-    fn gpu_bytes(&self) -> u64 {
-        self.weights_gpu + self.kv_gpu
-    }
-
-    fn cpu_bytes(&self) -> u64 {
-        self.weights_cpu + self.kv_cpu
-    }
-
-    /// True if every block and every expert stayed on the GPU. Moving PLE
-    /// tables off is allowed because it costs almost no speed.
-    fn keeps_everything_on_gpu(&self, block_count: u32) -> bool {
-        self.gpu_layers > block_count && self.experts_on_cpu_from.is_none()
-    }
-
-    fn move_to_cpu(&mut self, weights: u64, kv: u64) {
-        let weights = weights.min(self.weights_gpu);
-        let kv = kv.min(self.kv_gpu);
-        self.weights_gpu -= weights;
-        self.weights_cpu += weights;
-        self.kv_gpu -= kv;
-        self.kv_cpu += kv;
+    fn fully_on_gpu(&self) -> bool {
+        self.gpu_layers > 0 && self.cpu_blocks == 0 && self.light.is_empty()
     }
 }
 
-/// Fits one quant into `gpu_budget` bytes of VRAM, moving the cheapest
-/// tensors to system RAM first.
-fn place(
-    meta: &ModelMetadata,
-    weights: &WeightBreakdown,
-    kv_per_layer: &[u64],
-    gpu_budget: u64,
-) -> Placement {
-    let blocks = meta.block_count;
-    let kv_total: u64 = kv_per_layer.iter().sum();
-    let mut p = Placement {
-        gpu_layers: blocks + 1,
-        overrides: Vec::new(),
-        weights_gpu: weights.total_bytes,
-        weights_cpu: 0,
-        kv_gpu: kv_total,
-        kv_cpu: 0,
-        experts_on_cpu_from: None,
-    };
+/// Finds the placement that keeps the most work on the GPUs, or `None` if the
+/// quant does not fit at all.
+fn place(fp: &Footprint, meta: &ModelMetadata, budget: &MemoryBudget) -> Option<Placement> {
+    let n = meta.block_count as usize;
+    let devices = &budget.devices;
+    let total_ram = budget.ram_total_bytes;
 
-    if gpu_budget == 0 {
-        // CPU backend, or no GPU with room: plain `-ngl 0`, no override rules.
-        p.gpu_layers = 0;
-        p.move_to_cpu(weights.total_bytes, kv_total);
-        return p;
-    }
+    if !devices.is_empty() {
+        let caps: Vec<u64> = devices
+            .iter()
+            .map(|d| d.usable_bytes.saturating_sub(COMPUTE_SCRATCH_BYTES))
+            .collect();
+        let from_back = fill_from_back(devices);
 
-    // (a) Per-layer token embeddings: almost free to serve from RAM.
-    let ple = weights.per_layer_token_embd_bytes;
-    if p.gpu_bytes() > gpu_budget && ple > 0 {
-        p.overrides.push(PLE_TO_CPU.to_owned());
-        p.move_to_cpu(ple, 0);
-    }
+        for (cpu_blocks, light_count) in offload_steps(n, fp.weights.expert_bytes() > 0) {
+            // Light blocks come last in fill order, so the fastest GPU gets
+            // full blocks. Front fill ends at the top block; back fill ends
+            // at the lowest GPU block.
+            let light = if from_back {
+                cpu_blocks..cpu_blocks + light_count
+            } else {
+                n - light_count..n
+            };
+            let items: Vec<u64> = (cpu_blocks..n)
+                .map(|b| fp.block_on_gpu(b, light.contains(&b)))
+                .chain([fp.output_on_gpu()])
+                .collect();
+            // `let ... else` binds on success and must leave the loop
+            // iteration otherwise; here it skips to the next step.
+            let Some((mut device_layers, bytes)) = fill(&items, &caps, from_back) else {
+                continue;
+            };
+            let output_device = device_layers.iter().rposition(|&count| count > 0)?;
+            device_layers[output_device] += meta.mtp_block_count;
+            let device_bytes = bytes
+                .iter()
+                .zip(&device_layers)
+                .map(|(&b, &count)| {
+                    if count > 0 {
+                        b + COMPUTE_SCRATCH_BYTES
+                    } else {
+                        0
+                    }
+                })
+                .collect();
 
-    // (b) MoE experts, from the top block down. Only a few experts run per
-    // token, so the CPU handles them reasonably well. Attention weights and
-    // the KV cache stay in VRAM.
-    if p.gpu_bytes() > gpu_budget && weights.expert_bytes() > 0 {
-        let mut first = blocks;
-        while p.gpu_bytes() > gpu_budget && first > 0 {
-            first -= 1;
-            p.move_to_cpu(weights.expert_bytes_per_layer[first as usize], 0);
+            let placement = Placement {
+                cpu_blocks,
+                gpu_layers: (n - cpu_blocks) as u32 + meta.mtp_block_count + 1,
+                host: fp.host(cpu_blocks, &light, false, total_ram),
+                cache_on_gpu: fp.cache[cpu_blocks..].iter().sum::<u64>() + fp.output_cache,
+                light,
+                device_layers,
+                device_bytes,
+            };
+            // RAM use usually grows with each step, but turning on lazy
+            // loading can shrink it, so keep looking rather than give up.
+            if budget.fits(&placement) {
+                return Some(placement);
+            }
         }
-        p.overrides.push(format!(
-            r"blk\.({})\.ffn_.*_exps\.=CPU",
-            numeric_range_regex(first, blocks - 1)
-        ));
-        p.experts_on_cpu_from = Some(first);
     }
 
-    // (c) Whole blocks. `-ngl N` keeps the *last* N blocks on the GPU, so
-    // blocks leave from the bottom, taking their KV cache with them.
-    if p.gpu_bytes() > gpu_budget {
-        let dense_per_block = weights.dense_bytes() / u64::from(blocks);
-        let mut on_gpu = blocks;
-        for &kv in kv_per_layer {
-            if p.gpu_bytes() <= gpu_budget {
+    // Everything on the CPU (`-ngl 0`).
+    let placement = Placement {
+        cpu_blocks: n,
+        light: 0..0,
+        device_layers: vec![0; devices.len()],
+        device_bytes: vec![0; devices.len()],
+        gpu_layers: 0,
+        host: fp.host(n, &(0..0), true, total_ram),
+        cache_on_gpu: 0,
+    };
+    budget.fits(&placement).then_some(placement)
+}
+
+/// `(cpu_blocks, light_blocks)` pairs from least to most offload. Moving MoE
+/// experts keeps attention and caches on the GPU, so all experts go before
+/// the first whole block does.
+fn offload_steps(n: usize, has_experts: bool) -> Vec<(usize, usize)> {
+    if has_experts {
+        (0..=n)
+            .map(|k| (0, k))
+            .chain((1..=n).map(|l| (l, n - l)))
+            .collect()
+    } else {
+        (0..=n).map(|l| (l, 0)).collect()
+    }
+}
+
+/// With llama.cpp's layer split, each token passes through every GPU in turn,
+/// so time per token is the sum of bytes over bandwidth. Filling the fastest
+/// GPU first minimises it. Device order is fixed, so if the fastest GPU sits
+/// in the back half, filling runs from the last device (and the output layer)
+/// backwards.
+fn fill_from_back(devices: &[DeviceBudget]) -> bool {
+    let fastest = (0..devices.len()).max_by_key(|&i| {
+        (
+            devices[i].bandwidth_gbps.unwrap_or(0),
+            devices[i].usable_bytes,
+        )
+    });
+    fastest.is_some_and(|i| 2 * i >= devices.len())
+}
+
+/// Greedy contiguous fill: each device, in fill order, takes the next items
+/// while they fit. Returns item counts and bytes per device, or `None` if
+/// items are left over.
+fn fill(items: &[u64], caps: &[u64], from_back: bool) -> Option<(Vec<u32>, Vec<u64>)> {
+    let mut counts = vec![0u32; caps.len()];
+    let mut bytes = vec![0u64; caps.len()];
+    let order: Vec<usize> = if from_back {
+        (0..caps.len()).rev().collect()
+    } else {
+        (0..caps.len()).collect()
+    };
+    let mut placed = 0;
+    for d in order {
+        while placed < items.len() {
+            let item = items[if from_back {
+                items.len() - 1 - placed
+            } else {
+                placed
+            }];
+            if bytes[d] + item > caps[d] {
                 break;
             }
-            p.move_to_cpu(dense_per_block, kv);
-            on_gpu -= 1;
+            bytes[d] += item;
+            counts[d] += 1;
+            placed += 1;
         }
-        if on_gpu == 0 {
-            // Sweep up the rounding remainder of the per-block division.
-            let rest = p.weights_gpu;
-            p.move_to_cpu(rest, 0);
-        }
-        p.gpu_layers = on_gpu;
     }
-    p
-}
-
-/// Chooses which GPUs to use, places the model, and returns the tensor split.
-///
-/// The single fastest GPU wins if it can hold every block and expert (PLE
-/// offload allowed). With llama.cpp's default layer split, GPUs take turns on
-/// each token, so adding a slower card would only add latency. Otherwise all
-/// usable GPUs share the model in proportion to their usable VRAM.
-fn place_on_gpus(
-    meta: &ModelMetadata,
-    weights: &WeightBreakdown,
-    kv_per_layer: &[u64],
-    budget: &MemoryBudget,
-) -> (Placement, Option<Vec<f64>>, u64) {
-    let gpus = &budget.gpus;
-    // A GPU too small to hold even the overhead gets a 0 share.
-    let active: Vec<usize> = (0..gpus.len())
-        .filter(|&i| gpus[i].usable_bytes > GPU_OVERHEAD_BYTES)
-        .collect();
-
-    let fastest = active
-        .iter()
-        .copied()
-        .max_by_key(|&i| (gpus[i].bandwidth_gbps.unwrap_or(0), gpus[i].usable_bytes));
-    let Some(fastest) = fastest else {
-        return (place(meta, weights, kv_per_layer, 0), None, 0);
-    };
-
-    let single_budget = gpus[fastest].usable_bytes - GPU_OVERHEAD_BYTES;
-    let single = place(meta, weights, kv_per_layer, single_budget);
-    if active.len() == 1 || single.keeps_everything_on_gpu(meta.block_count) {
-        let split = (gpus.len() > 1).then(|| {
-            (0..gpus.len())
-                .map(|i| if i == fastest { 1.0 } else { 0.0 })
-                .collect()
-        });
-        return (single, split, single_budget);
-    }
-
-    let pooled_budget: u64 = active
-        .iter()
-        .map(|&i| gpus[i].usable_bytes - GPU_OVERHEAD_BYTES)
-        .sum();
-    let usable_total: u64 = active.iter().map(|&i| gpus[i].usable_bytes).sum();
-    let split = (0..gpus.len())
-        .map(|i| {
-            if active.contains(&i) {
-                gpus[i].usable_bytes as f64 / usable_total as f64
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    (
-        place(meta, weights, kv_per_layer, pooled_budget),
-        Some(split),
-        pooled_budget,
-    )
+    (placed == items.len()).then_some((counts, bytes))
 }
 
 /// A regex alternation matching the integers `lo..=hi`, grouped by tens to
@@ -603,6 +793,13 @@ pub fn numeric_range_regex(lo: u32, hi: u32) -> String {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// A quant with its body BPW and tier.
+struct Candidate<'a> {
+    variant: &'a QuantVariant,
+    bpw: f64,
+    tier: QualityPriority,
+}
+
 /// Picks the best-fitting quant of `model` and how to place it on `hw`.
 pub fn solve(
     hw: &HardwareProfile,
@@ -611,7 +808,7 @@ pub fn solve(
     base: &BaseFlags,
 ) -> Result<LaunchPlan, SolverError> {
     let meta = &model.metadata;
-    validate_metadata(meta)?;
+    validate(meta, &model.variants)?;
 
     let windows_arm64 = hw.os == Os::Windows && hw.arch == Arch::Aarch64;
     // Safeguard: never offload to the GPU on Windows ARM64, even if a caller
@@ -625,125 +822,220 @@ pub fn solve(
     let mut notes = Vec::new();
     let context_tokens = if meta.context_length > 0 && prefs.context_tokens > meta.context_length {
         notes.push(format!(
-            "Requested context of {} tokens exceeds the model's trained maximum; using {}.",
+            "The requested context of {} tokens exceeds the model's trained maximum; using {}.",
             prefs.context_tokens, meta.context_length
         ));
         meta.context_length
     } else {
         prefs.context_tokens
     };
-
-    let kv_per_layer = kv_cache_bytes_per_layer(meta, context_tokens, base.kv_cache_type);
-    let kv_total: u64 = kv_per_layer.iter().sum();
-    let budget = memory_budget(hw, backend, prefs);
-    let candidates = candidates(model, prefs.priority)?;
-
-    for &(variant, tier) in &candidates {
-        validate_weights(meta, variant)?;
-        let (placement, tensor_split, gpu_budget) =
-            place_on_gpus(meta, &variant.weights, &kv_per_layer, &budget);
-        if !budget.fits(&placement) {
-            continue;
-        }
-
-        if tier != prefs.priority {
-            notes.push(format!(
-                "No {:?} quantization fits; fell back to {} from the {tier:?} tier.",
-                prefs.priority, variant.label
-            ));
-        }
-        for gpu in budget.gpus.iter().filter(|g| g.display_reserve_bytes > 0) {
-            notes.push(format!(
-                "Reserved {} on display GPU {} for the desktop.",
-                fmt_gib(gpu.display_reserve_bytes),
-                gpu.name
-            ));
-        }
-        if placement.overrides.iter().any(|rule| rule == PLE_TO_CPU) {
-            notes.push(
-                "Per-layer token embeddings run from system RAM (negligible speed cost).".into(),
-            );
-        }
-        if let Some(first) = placement.experts_on_cpu_from {
-            notes.push(format!(
-                "MoE experts of blocks {first}-{} run from system RAM; attention and KV cache stay in VRAM.",
-                meta.block_count - 1
-            ));
-        }
-        if backend != Backend::Cpu && placement.gpu_layers <= meta.block_count {
-            notes.push(format!(
-                "Only {} of {} blocks fit in VRAM; the rest run on the CPU, so generation will be slower.",
-                placement.gpu_layers, meta.block_count
-            ));
-        }
-
-        // "Model larger than 70% of physical RAM", measured on what actually
-        // lives in RAM. On Windows ARM64 that is the whole model.
-        let mmap_lazy_load =
-            placement.weights_cpu.saturating_mul(10) > hw.memory.total_bytes.saturating_mul(7);
-        if mmap_lazy_load {
-            notes.push(
-                "CPU-resident weights exceed 70% of physical RAM; loading lazily via mmap.".into(),
-            );
-        }
-
-        return Ok(LaunchPlan {
-            quant: variant.label.clone(),
-            backend,
-            context_tokens,
-            gpu_layers: placement.gpu_layers,
-            tensor_split,
-            threads: choose_threads(hw, base, windows_arm64),
-            flash_attn: base.flash_attn,
-            kv_cache_type: base.kv_cache_type,
-            mmap_lazy_load,
-            memory: MemoryEstimate {
-                weights_gpu_bytes: placement.weights_gpu,
-                weights_cpu_bytes: placement.weights_cpu,
-                kv_cache_bytes: kv_total,
-                kv_cache_gpu_bytes: placement.kv_gpu,
-                gpu_budget_bytes: gpu_budget,
-                ram_budget_bytes: budget.ram_usable_bytes,
-            },
-            tensor_overrides: placement.overrides,
-            notes,
-        });
+    let mtp = prefs.mtp && meta.mtp_block_count > 0;
+    if prefs.mtp && !mtp {
+        notes.push("This model has no MTP layers, so speculative decoding stays off.".into());
     }
 
-    // `candidates()` never returns an empty list, so a smallest one exists.
-    let smallest = candidates
+    let kv = base.kv_cache_type;
+    let cache = block_cache_bytes(meta, context_tokens, kv);
+    let mtp_cache = mtp.then(|| mtp_cache_bytes(meta, context_tokens, kv));
+    let budget = memory_budget(hw, backend, prefs);
+    let tiers = candidates(model, prefs.priority)?;
+
+    // A labelled block can `break` with a value: here, the first tier that
+    // has a fitting candidate.
+    let found = 'search: {
+        for tier in &tiers {
+            let fitting: Vec<(&Candidate, Placement)> = tier
+                .iter()
+                .filter_map(|c| {
+                    let fp = Footprint::new(meta, &c.variant.weights, &cache, mtp_cache);
+                    place(&fp, meta, &budget).map(|p| (c, p))
+                })
+                .collect();
+            // Max Speed: a slightly smaller quant that stays entirely in VRAM
+            // beats a larger one that spills to the CPU.
+            let pick = match tier.first().map(|c| c.tier) {
+                Some(QualityPriority::MaxSpeed) => fitting
+                    .iter()
+                    .position(|(_, p)| p.fully_on_gpu())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            if let Some(hit) = fitting.into_iter().nth(pick) {
+                break 'search Some(hit);
+            }
+        }
+        None
+    };
+
+    let Some((chosen, placement)) = found else {
+        // `candidates()` never returns an empty list, so a smallest one exists.
+        let smallest = tiers
+            .iter()
+            .flatten()
+            .min_by_key(|c| c.variant.weights.total_bytes)
+            .expect("candidate list is never empty");
+        let w = &smallest.variant.weights;
+        let lazy_ple = if w.per_layer_token_embd_bytes > LAZY_TENSOR_BYTES {
+            w.per_layer_token_embd_bytes
+        } else {
+            0
+        };
+        return Err(SolverError::DoesNotFit {
+            quant: smallest.variant.label.clone(),
+            needed_bytes: w.total_bytes - lazy_ple + cache.iter().sum::<u64>(),
+            available_bytes: budget.total_usable(),
+        });
+    };
+
+    let w = &chosen.variant.weights;
+    let fp = Footprint::new(meta, w, &cache, mtp_cache);
+    let p = placement;
+
+    let mut tensor_overrides = Vec::new();
+    let vram_usable: u64 = budget.devices.iter().map(|d| d.usable_bytes).sum();
+    if p.gpu_layers > 0 && w.per_layer_token_embd_bytes > 0 && w.total_bytes > vram_usable {
+        tensor_overrides.push(PLE_TO_CPU.to_owned());
+    }
+    if !p.light.is_empty() {
+        let (lo, hi) = (p.light.start as u32, p.light.end as u32 - 1);
+        tensor_overrides.push(format!(
+            r"blk\.({}){EXPERT_TENSOR_REGEX}=CPU",
+            numeric_range_regex(lo, hi)
+        ));
+    }
+
+    // ---- notes -----------------------------------------------------------
+    if chosen.tier != prefs.priority {
+        notes.push(format!(
+            "No {:?} quantization fits (or the repo has none); using {} ({:.2} bits per weight) from the {:?} tier.",
+            prefs.priority, chosen.variant.label, chosen.bpw, chosen.tier
+        ));
+    }
+    for d in budget.devices.iter().filter(|d| d.drives_display) {
+        notes.push(format!(
+            "Keeping {} of {} free for the desktop ({} in use when probed).",
+            fmt_gib(d.reserve_bytes),
+            d.name,
+            fmt_gib(d.in_use_bytes)
+        ));
+    }
+    if !p.light.is_empty() {
+        notes.push(format!(
+            "MoE experts of blocks {}-{} run from system RAM; attention and caches stay in VRAM.",
+            p.light.start,
+            p.light.end - 1
+        ));
+    }
+    if p.gpu_layers > 0 && p.cpu_blocks > 0 {
+        notes.push(format!(
+            "Blocks 0-{} of {} run on the CPU because VRAM is full, so generation will be slower.",
+            p.cpu_blocks - 1,
+            meta.block_count
+        ));
+    }
+    if p.host.ple_lazy {
+        notes.push(format!(
+            "The {} per-layer embedding table stays on disk and is read on demand, so it uses almost no RAM.",
+            fmt_gib(w.per_layer_token_embd_bytes)
+        ));
+    }
+    if p.host.mmap_lazy {
+        notes.push("Weights in system RAM exceed 70% of physical memory, so they load via mmap and lazy reads.".into());
+    }
+    let ram_needed = if budget.unified_memory {
+        p.device_bytes.iter().sum::<u64>() + p.host.bytes
+    } else {
+        p.host.bytes
+    };
+    if ram_needed > hw.memory.available_bytes {
+        notes.push(format!(
+            "This plan needs about {} of RAM but only {} was free when probed; close other apps before launching.",
+            fmt_gib(ram_needed),
+            fmt_gib(hw.memory.available_bytes)
+        ));
+    }
+
+    let devices = budget
+        .devices
         .iter()
-        .map(|&(variant, _)| variant)
-        .min_by_key(|v| v.weights.total_bytes)
-        .expect("candidate list is never empty");
-    Err(SolverError::DoesNotFit {
-        quant: smallest.label.clone(),
-        needed_bytes: smallest.weights.total_bytes + kv_total,
-        available_bytes: budget.total_usable(),
+        .zip(p.device_layers.iter().zip(&p.device_bytes))
+        .map(|(d, (&layers, &planned_bytes))| DeviceEstimate {
+            name: d.name.clone(),
+            layers,
+            planned_bytes,
+            usable_bytes: d.usable_bytes,
+        })
+        .collect();
+
+    Ok(LaunchPlan {
+        quant: chosen.variant.label.clone(),
+        bits_per_weight: chosen.bpw,
+        tier: chosen.tier,
+        backend,
+        context_tokens,
+        gpu_layers: p.gpu_layers,
+        tensor_split: (budget.devices.len() > 1 && p.gpu_layers > 0)
+            .then(|| p.device_layers.clone()),
+        tensor_overrides,
+        fit_target_mib: budget
+            .devices
+            .iter()
+            .map(|d| d.fit_target_bytes() / MIB)
+            .collect(),
+        threads: choose_threads(hw, base, windows_arm64),
+        flash_attn: base.flash_attn,
+        kv_cache_type: kv,
+        mmap_lazy_load: p.host.mmap_lazy,
+        mtp,
+        memory: MemoryEstimate {
+            devices,
+            host_bytes: p.host.bytes,
+            host_usable_bytes: budget.ram_usable_bytes,
+            cache_bytes: fp.cache_bytes(),
+            cache_on_gpu_bytes: p.cache_on_gpu,
+            ple_on_disk: p.host.ple_lazy,
+        },
+        notes,
     })
 }
 
-/// Variants in the allowed tiers, best first, each tagged with its tier.
-/// The returned references borrow from `model`; the lifetime ties them together.
+/// Variants grouped by tier in fallback order, each group best first: highest
+/// BPW (capped at [`MAX_USEFUL_BPW`]), then the smaller file.
 fn candidates(
     model: &ModelCandidate,
     priority: QualityPriority,
-) -> Result<Vec<(&QuantVariant, QualityPriority)>, SolverError> {
-    let mut out = Vec::new();
-    for &tier in priority.fallback_chain() {
-        let mut in_tier: Vec<&QuantVariant> = model
-            .variants
-            .iter()
-            .filter(|v| {
-                tier.quant_labels()
-                    .iter()
-                    .any(|label| label.eq_ignore_ascii_case(&v.label))
-            })
-            .collect();
-        in_tier.sort_by_key(|v| std::cmp::Reverse(v.weights.total_bytes));
-        out.extend(in_tier.into_iter().map(|v| (v, tier)));
-    }
-    if out.is_empty() {
+) -> Result<Vec<Vec<Candidate<'_>>>, SolverError> {
+    let tiers: Vec<Vec<Candidate>> = priority
+        .fallback_chain()
+        .iter()
+        .map(|&tier| {
+            let mut in_tier: Vec<Candidate> = model
+                .variants
+                .iter()
+                .map(|variant| {
+                    let bpw = variant.weights.block_bits_per_weight();
+                    Candidate {
+                        variant,
+                        bpw,
+                        tier: QualityPriority::for_bits_per_weight(bpw),
+                    }
+                })
+                .filter(|c| c.tier == tier)
+                .collect();
+            in_tier.sort_by(|a, b| {
+                let score = |c: &Candidate| c.bpw.min(MAX_USEFUL_BPW);
+                score(b).total_cmp(&score(a)).then(
+                    a.variant
+                        .weights
+                        .total_bytes
+                        .cmp(&b.variant.weights.total_bytes),
+                )
+            });
+            in_tier
+        })
+        .collect();
+
+    if tiers.iter().all(Vec::is_empty) {
         let available = model
             .variants
             .iter()
@@ -755,7 +1047,7 @@ fn candidates(
             available,
         });
     }
-    Ok(out)
+    Ok(tiers)
 }
 
 fn choose_threads(hw: &HardwareProfile, base: &BaseFlags, windows_arm64: bool) -> u32 {
@@ -766,27 +1058,26 @@ fn choose_threads(hw: &HardwareProfile, base: &BaseFlags, windows_arm64: bool) -
     base.threads.unwrap_or(hw.cpu.performance_cores).max(1)
 }
 
-fn validate_metadata(meta: &ModelMetadata) -> Result<(), SolverError> {
-    if meta.block_count == 0 {
+fn validate(meta: &ModelMetadata, variants: &[QuantVariant]) -> Result<(), SolverError> {
+    let n = meta.block_count as usize;
+    if n == 0 {
         return Err(SolverError::InvalidModel("block_count is 0".into()));
     }
-    if meta.kv_heads_per_layer.len() != meta.block_count as usize {
+    if meta.blocks.len() != n {
         return Err(SolverError::InvalidModel(format!(
-            "{} KV-head entries for {} blocks",
-            meta.kv_heads_per_layer.len(),
-            meta.block_count
+            "{} block layouts for {n} blocks",
+            meta.blocks.len()
         )));
     }
-    Ok(())
-}
-
-fn validate_weights(meta: &ModelMetadata, variant: &QuantVariant) -> Result<(), SolverError> {
-    let experts = variant.weights.expert_bytes_per_layer.len();
-    if experts != 0 && experts != meta.block_count as usize {
-        return Err(SolverError::InvalidModel(format!(
-            "{}: expert sizes for {experts} blocks, model has {}",
-            variant.label, meta.block_count
-        )));
+    for v in variants {
+        let w = &v.weights;
+        if w.block_dense_bytes.len() != n || w.block_expert_bytes.len() != n {
+            return Err(SolverError::InvalidModel(format!(
+                "{}: per-block sizes for {} blocks, model has {n}",
+                v.label,
+                w.block_dense_bytes.len()
+            )));
+        }
     }
     Ok(())
 }
@@ -798,8 +1089,7 @@ fn validate_weights(meta: &ModelMetadata, variant: &QuantVariant) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::{HeadCountKv, kv_heads_per_layer};
-    use crate::hardware::{CpuInfo, GpuInfo, GpuVendor, MIB, MemoryInfo, select_backend};
+    use crate::hardware::{CpuInfo, GpuInfo, GpuVendor, MemoryInfo, select_backend};
 
     // ---- hardware fixtures -------------------------------------------------
 
@@ -833,7 +1123,8 @@ mod tests {
         }
     }
 
-    /// Profile A: macOS M2 Max, 96 GB unified RAM, 38-core Metal GPU.
+    /// Profile A: macOS M2 Max, 96 GB unified RAM, 38-core Metal GPU. Metal's
+    /// working-set limit is 75% of RAM.
     fn profile_a() -> HardwareProfile {
         let mut gpu = GpuInfo::new("Apple M2 Max", GpuVendor::Apple, 72 * GIB);
         gpu.unified_memory = true;
@@ -848,12 +1139,14 @@ mod tests {
         )
     }
 
-    /// Profile B: Windows x64, RTX 3090 Ti 24 GB + RTX 5060 Ti 16 GB (the
-    /// display GPU, 8 GB reserved), 192 GB DDR5.
+    /// Profile B: Windows x64, RTX 3090 Ti 24 GB (compute, 0.5 GiB in use) +
+    /// RTX 5060 Ti 16 GB (display, desktop using 2.5 GiB), 192 GB DDR5.
     fn profile_b() -> HardwareProfile {
-        let compute = GpuInfo::new("NVIDIA GeForce RTX 3090 Ti", GpuVendor::Nvidia, 24 * GIB);
+        let mut compute = GpuInfo::new("NVIDIA GeForce RTX 3090 Ti", GpuVendor::Nvidia, 24 * GIB);
+        compute.vram_free_bytes = Some(23 * GIB + 512 * MIB);
         let mut display = GpuInfo::new("NVIDIA GeForce RTX 5060 Ti", GpuVendor::Nvidia, 16 * GIB);
         display.drives_display = true;
+        display.vram_free_bytes = Some(13 * GIB + 512 * MIB);
         profile(
             Os::Windows,
             Arch::X86_64,
@@ -863,6 +1156,7 @@ mod tests {
         )
     }
 
+    /// The AGENTS.md scenario: 8 GB reserved on the display GPU.
     fn prefs_b() -> Preferences {
         Preferences {
             display_vram_reserve_override: Some(8 * GIB),
@@ -888,74 +1182,206 @@ mod tests {
 
     // ---- model fixtures ----------------------------------------------------
 
-    fn gib(x: f64) -> u64 {
-        (x * GIB as f64) as u64
+    /// Qwen4-35B-A3B as read by `llama-tuner inspect` from unsloth's
+    /// `UD-Q6_K_XL` GGUF: 40 blocks (every 4th is attention, the rest Gated
+    /// DeltaNet) plus 1 MTP block, 256 experts, and a 20 GiB Engram table.
+    fn qwen4_metadata() -> ModelMetadata {
+        ModelMetadata {
+            architecture: "qwen4exp".into(),
+            block_count: 40,
+            mtp_block_count: 1,
+            context_length: 1_048_576,
+            embedding_length: 2048,
+            vocab_size: 248_320,
+            blocks: (0..40)
+                .map(|i| {
+                    if i % 4 == 3 {
+                        BlockMemory::Attention { kv_heads: 2 }
+                    } else {
+                        BlockMemory::Recurrent
+                    }
+                })
+                .collect(),
+            key_length: 256,
+            value_length: 256,
+            mla_cache_length: 0,
+            indexer_key_length: 128,
+            recurrent_state_elements: 548_864,
+            expert_count: 256,
+            expert_used_count: 8,
+        }
     }
 
-    /// Synthetic Qwen4-35B-A3B-style hybrid MoE with Engram embeddings:
-    /// 40 blocks, 1 in 4 full attention (2 KV heads, 256-dim heads).
-    /// Each quant is 12% PLE and 75% routed experts, spread evenly.
-    fn hybrid_moe() -> ModelCandidate {
-        let quants = [
-            ("Q8_0", 39.0),
-            ("UD-Q6_K_XL", 31.0),
-            ("Q6_K", 30.0),
-            ("UD-Q4_K_XL", 23.0),
-            ("Q4_K_M", 22.5),
-            ("UD-IQ4_XS", 20.0),
-            ("IQ3_M", 17.0),
-            ("UD-IQ3_XXS", 15.0),
-        ];
+    fn qwen4_measured_weights() -> WeightBreakdown {
+        let block_dense_bytes: Vec<u64> = (0..40)
+            .map(|i| match i {
+                1 => 92_525_312, // also holds the Engram projection
+                i if i % 4 == 3 => 46_087_168,
+                _ => 50_418_432,
+            })
+            .collect();
+        let block_expert_bytes = vec![660_602_880; 40];
+        let (token_embd, ple, output, mtp) =
+            (540_344_320, 21_760_487_424, 544_833_536, 915_168_256);
+        WeightBreakdown {
+            total_bytes: token_embd
+                + ple
+                + output
+                + mtp
+                + block_dense_bytes.iter().sum::<u64>()
+                + block_expert_bytes.iter().sum::<u64>(),
+            token_embd_bytes: token_embd,
+            per_layer_token_embd_bytes: ple,
+            output_bytes: output,
+            block_dense_bytes,
+            block_expert_bytes,
+            mtp_bytes: mtp,
+            block_params: 34_016_285_824,
+        }
+    }
+
+    /// Another quant of Qwen4: the measured file with block, output and MTP
+    /// tensors scaled to `bpw`. The embedding tables stay at Q8_0, as in the
+    /// measured file. Real files differ a little; these are test inputs, not
+    /// predictions.
+    fn qwen4_scaled(bpw: f64) -> WeightBreakdown {
+        let m = qwen4_measured_weights();
+        let ratio = bpw / m.block_bits_per_weight();
+        let scale = |bytes: u64| (bytes as f64 * ratio) as u64;
+        let mut w = WeightBreakdown {
+            output_bytes: scale(m.output_bytes),
+            mtp_bytes: scale(m.mtp_bytes),
+            block_dense_bytes: m.block_dense_bytes.iter().map(|&b| scale(b)).collect(),
+            block_expert_bytes: m.block_expert_bytes.iter().map(|&b| scale(b)).collect(),
+            ..m
+        };
+        w.total_bytes = w.token_embd_bytes
+            + w.per_layer_token_embd_bytes
+            + w.output_bytes
+            + w.mtp_bytes
+            + w.block_bytes();
+        w
+    }
+
+    const QWEN4_QUANTS: &[(&str, f64)] = &[
+        ("Q8_0", 8.5),
+        ("UD-Q6_K_XL", 6.688), // the measured file
+        ("Q6_K", 6.56),
+        ("UD-Q5_K_XL", 5.7),
+        ("Q4_K_M", 4.85),
+        ("UD-Q4_K_XL", 4.7),
+        ("UD-IQ4_XS", 4.3),
+        ("IQ3_M", 3.7),
+        ("UD-IQ3_XXS", 3.1),
+    ];
+
+    fn qwen4_with(quants: &[(&str, f64)]) -> ModelCandidate {
         let variants = quants
             .iter()
-            .map(|&(label, size)| {
-                let total = gib(size);
+            .map(|&(label, bpw)| QuantVariant {
+                label: label.into(),
+                weights: if label == "UD-Q6_K_XL" {
+                    qwen4_measured_weights()
+                } else {
+                    qwen4_scaled(bpw)
+                },
+            })
+            .collect();
+        ModelCandidate {
+            name: "Qwen4-35B-A3B".into(),
+            metadata: qwen4_metadata(),
+            variants,
+        }
+    }
+
+    fn qwen4() -> ModelCandidate {
+        qwen4_with(QWEN4_QUANTS)
+    }
+
+    /// A dense transformer with Llama-3 proportions.
+    struct DenseShape {
+        name: &'static str,
+        blocks: u32,
+        block_params: u64,
+        /// Parameters in each of `token_embd` and `output`.
+        embd_params: u64,
+        kv_heads: u32,
+        head_dim: u32,
+        context: u32,
+        vocab: u32,
+    }
+
+    const LLAMA_70B: DenseShape = DenseShape {
+        name: "Llama-3.3-70B",
+        blocks: 80,
+        block_params: 856_000_000,
+        embd_params: 128_256 * 8192,
+        kv_heads: 8,
+        head_dim: 128,
+        context: 131_072,
+        vocab: 128_256,
+    };
+
+    const LLAMA_8B: DenseShape = DenseShape {
+        name: "Llama-3.1-8B",
+        blocks: 32,
+        block_params: 218_112_000,
+        embd_params: 128_256 * 4096,
+        kv_heads: 8,
+        head_dim: 128,
+        context: 131_072,
+        vocab: 128_256,
+    };
+
+    const DENSE_QUANTS: &[(&str, f64)] = &[("Q8_0", 8.5), ("Q6_K", 6.5625), ("Q4_K_M", 4.85)];
+
+    fn dense(shape: &DenseShape, quants: &[(&str, f64)]) -> ModelCandidate {
+        let n = shape.blocks as usize;
+        let bytes = |params: u64, bpw: f64| (params as f64 * bpw / 8.0) as u64;
+        let variants = quants
+            .iter()
+            .map(|&(label, bpw)| {
+                let block = bytes(shape.block_params, bpw);
+                let token_embd = bytes(shape.embd_params, bpw);
+                // The output head is usually kept at Q6_K or better.
+                let output = bytes(shape.embd_params, bpw.max(6.5625));
                 QuantVariant {
                     label: label.into(),
                     weights: WeightBreakdown {
-                        total_bytes: total,
-                        per_layer_token_embd_bytes: total * 12 / 100,
-                        expert_bytes_per_layer: vec![total * 75 / 100 / 40; 40],
+                        total_bytes: token_embd + output + block * n as u64,
+                        token_embd_bytes: token_embd,
+                        per_layer_token_embd_bytes: 0,
+                        output_bytes: output,
+                        block_dense_bytes: vec![block; n],
+                        block_expert_bytes: vec![0; n],
+                        mtp_bytes: 0,
+                        block_params: shape.block_params * n as u64,
                     },
                 }
             })
             .collect();
         ModelCandidate {
-            name: "Qwen4-35B-A3B (synthetic)".into(),
-            metadata: ModelMetadata {
-                architecture: "qwen4moe".into(),
-                block_count: 40,
-                context_length: 262_144,
-                kv_heads_per_layer: kv_heads_per_layer(40, &HeadCountKv::Uniform(2), Some(4)),
-                key_length: 256,
-                value_length: 256,
-            },
-            variants,
-        }
-    }
-
-    /// Synthetic 70B dense transformer: 80 blocks, 8 KV heads, 128-dim heads.
-    fn dense_70b() -> ModelCandidate {
-        let variants = [("Q8_0", 75.0), ("Q6_K", 58.0), ("Q4_K_M", 42.5)]
-            .iter()
-            .map(|&(label, size)| QuantVariant {
-                label: label.into(),
-                weights: WeightBreakdown {
-                    total_bytes: gib(size),
-                    per_layer_token_embd_bytes: 0,
-                    expert_bytes_per_layer: Vec::new(),
-                },
-            })
-            .collect();
-        ModelCandidate {
-            name: "Dense-70B (synthetic)".into(),
+            name: shape.name.into(),
             metadata: ModelMetadata {
                 architecture: "llama".into(),
-                block_count: 80,
-                context_length: 131_072,
-                kv_heads_per_layer: vec![8; 80],
-                key_length: 128,
-                value_length: 128,
+                block_count: shape.blocks,
+                mtp_block_count: 0,
+                context_length: shape.context,
+                embedding_length: 0,
+                vocab_size: shape.vocab,
+                blocks: vec![
+                    BlockMemory::Attention {
+                        kv_heads: shape.kv_heads
+                    };
+                    n
+                ],
+                key_length: shape.head_dim,
+                value_length: shape.head_dim,
+                mla_cache_length: 0,
+                indexer_key_length: 0,
+                recurrent_state_elements: 0,
+                expert_count: 0,
+                expert_used_count: 0,
             },
             variants,
         }
@@ -969,50 +1395,88 @@ mod tests {
         }
     }
 
-    fn assert_split(plan: &LaunchPlan, expected: &[f64]) {
-        let split = plan.tensor_split.as_ref().expect("expected a tensor split");
-        assert_eq!(split.len(), expected.len());
-        for (got, want) in split.iter().zip(expected) {
+    fn solve_default(
+        hw: &HardwareProfile,
+        model: &ModelCandidate,
+        prefs: &Preferences,
+    ) -> LaunchPlan {
+        solve(hw, model, prefs, &BaseFlags::default()).unwrap()
+    }
+
+    /// Every plan must respect every budget it was given.
+    fn assert_within_budget(plan: &LaunchPlan) {
+        for d in &plan.memory.devices {
             assert!(
-                (got - want).abs() < 1e-9,
-                "split {split:?}, expected {expected:?}"
+                d.planned_bytes <= d.usable_bytes,
+                "{} overfilled: {d:?}",
+                d.name
             );
+        }
+        assert!(plan.memory.host_bytes <= plan.memory.host_usable_bytes);
+        let layers: u32 = plan.memory.devices.iter().map(|d| d.layers).sum();
+        if plan.gpu_layers > 0 {
+            assert_eq!(layers, plan.gpu_layers, "every GPU layer is on some GPU");
         }
     }
 
     // ---- building blocks ---------------------------------------------------
 
     #[test]
-    fn hybrid_kv_cache_counts_only_attention_blocks() {
-        let meta = hybrid_moe().metadata;
-        // 10 attention blocks × 2 heads × (256 + 256) dims × 262144 tokens × 2 bytes.
-        assert_eq!(kv_cache_bytes(&meta, 262_144, KvCacheType::F16), 5 * GIB);
-
-        let all_attention = ModelMetadata {
-            kv_heads_per_layer: vec![2; 40],
-            ..meta.clone()
-        };
-        assert_eq!(
-            kv_cache_bytes(&all_attention, 262_144, KvCacheType::F16),
-            20 * GIB
-        );
-
-        // q8_0 stores 32 values in 34 bytes instead of 64.
-        assert_eq!(
-            kv_cache_bytes(&meta, 262_144, KvCacheType::Q8_0),
-            5 * GIB / 64 * 34
-        );
+    fn qwen4_cache_counts_attention_and_recurrent_blocks() {
+        let cache = block_cache_bytes(&qwen4_metadata(), 262_144, KvCacheType::F16);
+        // Attention block: (2 heads × (256 + 256) + 128 indexer dims) × 2 bytes
+        // = 2304 bytes per token.
+        assert_eq!(cache[3], 2304 * 262_144);
+        // Gated DeltaNet block: 548,864 f32 values per slot, 4 slots.
+        assert_eq!(cache[0], 548_864 * 4 * 4);
+        let total: u64 = cache.iter().sum();
+        assert_eq!(total, 10 * 2304 * 262_144 + 30 * 548_864 * 16);
     }
 
     #[test]
-    fn ram_reserve_presets_are_capped_on_small_machines() {
+    fn sliding_window_and_mla_caches() {
+        let mut meta = dense(&LLAMA_8B, DENSE_QUANTS).metadata;
+        meta.blocks[0] = BlockMemory::SlidingWindow {
+            kv_heads: 8,
+            window: 1024,
+        };
+        let cache = block_cache_bytes(&meta, 131_072, KvCacheType::F16);
+        // 1024 × 4 slots + 512 = 4608 cells instead of 131,072.
+        assert_eq!(cache[0], 8 * 256 * 4608 * 2);
+        assert_eq!(cache[1], 8 * 256 * 131_072 * 2);
+
+        meta.mla_cache_length = 576; // DeepSeek: kv_lora_rank 512 + 64 rope dims
+        let cache = block_cache_bytes(&meta, 32_768, KvCacheType::Q8_0);
+        assert_eq!(cache[1], 576 * 32_768 / 32 * 34);
+    }
+
+    #[test]
+    fn ram_reserve_has_an_os_floor_and_a_cap() {
         let reserve = |h: Headroom, ram_gib: u64| h.ram_reserve_bytes(ram_gib * GIB) / GIB;
         assert_eq!(reserve(Headroom::Balanced, 192), 24);
         assert_eq!(reserve(Headroom::Light, 192), 32);
         assert_eq!(reserve(Headroom::Balanced, 96), 24);
+        assert_eq!(reserve(Headroom::Balanced, 32), 8, "capped at 1/4");
+        assert_eq!(reserve(Headroom::Light, 32), 16, "capped at 1/2");
         assert_eq!(reserve(Headroom::Aggressive, 32), 4);
-        assert_eq!(reserve(Headroom::Balanced, 32), 8);
-        assert_eq!(reserve(Headroom::Light, 32), 16);
+        assert_eq!(
+            reserve(Headroom::Aggressive, 16),
+            4,
+            "OS floor beats the 1/8 cap"
+        );
+    }
+
+    #[test]
+    fn tiers_follow_bits_per_weight() {
+        use QualityPriority::*;
+        let tier = QualityPriority::for_bits_per_weight;
+        assert_eq!(tier(8.5), MaxQuality); // Q8_0
+        assert_eq!(tier(6.56), MaxQuality); // Q6_K
+        assert_eq!(tier(5.7), MaxQuality); // Q5_K_M
+        assert_eq!(tier(4.85), Balanced); // Q4_K_M
+        assert_eq!(tier(4.25), Balanced); // IQ4_XS
+        assert_eq!(tier(3.7), MaxSpeed); // IQ3_M
+        assert_eq!(tier(3.06), MaxSpeed); // IQ3_XXS
     }
 
     #[test]
@@ -1024,6 +1488,24 @@ mod tests {
         assert_eq!(numeric_range_regex(95, 105), "9[5-9]|10[0-5]");
     }
 
+    #[test]
+    fn fill_keeps_each_device_contiguous() {
+        let items = [5, 5, 5, 5, 3];
+        assert_eq!(
+            fill(&items, &[20, 14], false),
+            Some((vec![4, 1], vec![20, 3]))
+        );
+        assert_eq!(
+            fill(&items, &[20, 14], true),
+            Some((vec![2, 3], vec![10, 13]))
+        );
+        assert_eq!(
+            fill(&items, &[12, 10], false),
+            None,
+            "a 15-byte tail is left over"
+        );
+    }
+
     // ---- Profile A: macOS M2 Max ------------------------------------------
 
     #[test]
@@ -1031,189 +1513,220 @@ mod tests {
         let budget = memory_budget(&profile_a(), Backend::Metal, &Preferences::default());
         assert!(budget.unified_memory);
         assert_eq!(budget.ram_usable_bytes, 72 * GIB); // 96 − 24 GiB headroom
-        assert_eq!(budget.gpus.len(), 1);
-        assert_eq!(budget.gpus[0].usable_bytes, 72 * GIB);
+        let gpu = &budget.devices[0];
         assert_eq!(
-            budget.gpus[0].display_reserve_bytes, 0,
-            "no display reserve on unified memory"
+            gpu.usable_bytes,
+            71 * GIB,
+            "working set minus the 1 GiB margin"
         );
+        assert!(!gpu.drives_display, "no display reserve on unified memory");
+        assert_eq!(gpu.fit_target_bytes(), GIB);
     }
 
     #[test]
-    fn profile_a_dense_70b_max_quality_picks_q6_k_fully_on_metal() {
-        let prefs = with(QualityPriority::MaxQuality, 32_768, Preferences::default());
-        let plan = solve(&profile_a(), &dense_70b(), &prefs, &BaseFlags::default()).unwrap();
+    fn profile_a_qwen4_q8_fits_on_metal_with_ple_left_on_disk() {
+        let prefs = with(QualityPriority::MaxQuality, 262_144, Preferences::default());
+        let plan = solve_default(&profile_a(), &qwen4(), &prefs);
 
-        // Q8_0 (75 GiB + 10 GiB KV) cannot fit the 72 GiB shared pool.
-        assert_eq!(plan.quant, "Q6_K");
+        assert_eq!(plan.quant, "Q8_0");
         assert_eq!(plan.backend, Backend::Metal);
-        assert_eq!(plan.gpu_layers, 81);
-        assert!(plan.tensor_overrides.is_empty());
+        assert_eq!(plan.gpu_layers, 42, "40 blocks + MTP block + output layer");
+        assert!(
+            plan.tensor_overrides.is_empty(),
+            "34 GiB of blocks fit in 71 GiB"
+        );
         assert_eq!(plan.tensor_split, None);
         assert_eq!(plan.threads, 8, "performance cores only");
         assert!(!plan.mmap_lazy_load);
+        assert!(
+            plan.memory.ple_on_disk,
+            "the 20 GiB Engram table is over 4 GiB"
+        );
+        assert!(
+            plan.memory.host_bytes < GIB,
+            "only token_embd is resident in RAM"
+        );
+        assert_eq!(plan.memory.cache_on_gpu_bytes, plan.memory.cache_bytes);
+        assert_within_budget(&plan);
     }
 
     #[test]
-    fn profile_a_hybrid_moe_q8_at_256k_context() {
-        let prefs = with(QualityPriority::MaxQuality, 262_144, Preferences::default());
-        let base = BaseFlags {
-            threads: Some(6),
-            ..BaseFlags::default()
-        };
-        let plan = solve(&profile_a(), &hybrid_moe(), &prefs, &base).unwrap();
+    fn profile_a_dense_70b_max_quality_picks_q6_k() {
+        let prefs = with(QualityPriority::MaxQuality, 32_768, Preferences::default());
+        let plan = solve_default(&profile_a(), &dense(&LLAMA_70B, DENSE_QUANTS), &prefs);
 
-        assert_eq!(plan.quant, "Q8_0");
-        assert_eq!(plan.memory.kv_cache_bytes, 5 * GIB);
-        assert_eq!(plan.memory.kv_cache_gpu_bytes, 5 * GIB);
+        // Q8_0 needs 68 GiB of blocks plus 10 GiB of KV cache: over the 72 GiB pool.
+        assert_eq!(plan.quant, "Q6_K");
+        assert_eq!(plan.gpu_layers, 81);
         assert!(plan.tensor_overrides.is_empty());
-        assert_eq!(plan.threads, 6, "benchmark winner is honoured");
+        assert!(!plan.memory.ple_on_disk);
+        assert_within_budget(&plan);
     }
 
     #[test]
     fn context_is_clamped_to_the_trained_maximum() {
         let prefs = with(QualityPriority::Balanced, 524_288, Preferences::default());
-        let plan = solve(&profile_a(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
-        assert_eq!(plan.context_tokens, 262_144);
+        let plan = solve_default(&profile_a(), &dense(&LLAMA_8B, DENSE_QUANTS), &prefs);
+        assert_eq!(plan.context_tokens, 131_072);
         assert!(plan.notes.iter().any(|n| n.contains("trained maximum")));
     }
 
     // ---- Profile B: Windows x64 dual GPU ----------------------------------
 
     #[test]
-    fn profile_b_display_reserve_shapes_the_budget() {
+    fn profile_b_display_reserve_follows_measured_desktop_use() {
         let hw = profile_b();
-        let usable = |prefs: &Preferences| {
-            memory_budget(&hw, Backend::Cuda, prefs)
-                .gpus
+        let mib = |prefs: &Preferences| {
+            let budget = memory_budget(&hw, Backend::Cuda, prefs);
+            let usable = budget
+                .devices
                 .iter()
-                .map(|g| g.usable_bytes / GIB)
-                .collect::<Vec<_>>()
+                .map(|d| d.usable_bytes / MIB)
+                .collect::<Vec<_>>();
+            let fit = budget
+                .devices
+                .iter()
+                .map(|d| d.fit_target_bytes() / MIB)
+                .collect::<Vec<_>>();
+            (usable, fit)
         };
-        assert_eq!(
-            usable(&prefs_b()),
-            vec![24, 8],
-            "8 GiB override on the display GPU only"
-        );
-        assert_eq!(
-            usable(&Preferences::default()),
-            vec![24, 12],
-            "Balanced reserves 4 GiB"
-        );
-        let light = Preferences {
-            headroom: Headroom::Light,
+        let headroom = |headroom| Preferences {
+            headroom,
             ..Preferences::default()
         };
-        assert_eq!(
-            usable(&light),
-            vec![24, 8],
-            "Light caps the display GPU at 50%"
-        );
-        let aggressive = Preferences {
-            headroom: Headroom::Aggressive,
-            ..Preferences::default()
-        };
-        assert_eq!(usable(&aggressive), vec![24, 15]);
+
+        // Compute GPU: 0.5 GiB in use + 1 GiB margin. Display GPU: the 8 GiB
+        // override beats 2.5 GiB in use + 2 GiB growth.
+        assert_eq!(mib(&prefs_b()), (vec![23_040, 8192], vec![1024, 5632]));
+        // Balanced: 2.5 + 2 = 4.5 GiB beats the 4 GiB allowance.
+        assert_eq!(mib(&headroom(Headroom::Balanced)).0, vec![23_040, 11_776]);
+        // Aggressive: 2.5 + 1 = 3.5 GiB.
+        assert_eq!(mib(&headroom(Headroom::Aggressive)).0, vec![23_040, 12_800]);
+        // Light: half the display GPU.
+        assert_eq!(mib(&headroom(Headroom::Light)).0, vec![23_040, 8192]);
+
+        // No measurement: the allowance alone.
+        let mut unmeasured = profile_b();
+        unmeasured.gpus[1].vram_free_bytes = None;
+        let budget = memory_budget(&unmeasured, Backend::Cuda, &Preferences::default());
+        assert_eq!(budget.devices[1].usable_bytes, 12 * GIB);
     }
 
     #[test]
-    fn profile_b_large_moe_splits_by_usable_vram_and_offloads_top_experts() {
+    fn profile_b_qwen4_q8_splits_per_device_and_offloads_top_experts() {
         let prefs = with(QualityPriority::MaxQuality, 131_072, prefs_b());
-        let plan = solve(&profile_b(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
+        let plan = solve_default(&profile_b(), &qwen4(), &prefs);
 
         assert_eq!(
             plan.quant, "Q8_0",
             "VRAM + RAM is plenty, so quality is not reduced"
         );
         assert_eq!(plan.backend, Backend::Cuda);
-        assert_split(&plan, &[0.75, 0.25]);
-        // PLE goes first; then the top 10 blocks' experts (30-39) move to RAM.
+        assert_eq!(plan.gpu_layers, 42);
+        // The 3090 Ti (22.5 GiB usable) is filled first with 23 full blocks.
+        // The 5060 Ti (8 GiB) takes blocks 23-39, the MTP block and the
+        // output layer; experts of blocks 27-39 move to RAM to make room.
+        assert_eq!(plan.tensor_split, Some(vec![23, 19]));
         assert_eq!(
             plan.tensor_overrides,
             vec![
                 PLE_TO_CPU.to_owned(),
-                r"blk\.(3[0-9])\.ffn_.*_exps\.=CPU".to_owned()
+                r"blk\.(2[7-9]|3[0-9])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU".to_owned()
             ]
         );
         assert_eq!(
-            plan.gpu_layers, 41,
-            "attention for every block stays on GPU"
+            plan.memory.cache_on_gpu_bytes, plan.memory.cache_bytes,
+            "caches stay in VRAM"
         );
-        assert_eq!(
-            plan.memory.kv_cache_gpu_bytes, plan.memory.kv_cache_bytes,
-            "KV cache stays in VRAM"
-        );
-        assert!(
-            plan.memory.weights_gpu_bytes + plan.memory.kv_cache_bytes
-                <= plan.memory.gpu_budget_bytes
-        );
+        assert_eq!(plan.fit_target_mib, vec![1024, 5632]);
         assert_eq!(plan.threads, 16);
+        assert_within_budget(&plan);
     }
 
     #[test]
-    fn profile_b_ple_offload_alone_keeps_the_model_on_the_fast_gpu() {
-        // UD-Q4_K_XL (23 GiB) + KV is just over the 3090 Ti's 23 GiB budget.
-        // Dropping PLE to RAM is enough, so the slower 5060 Ti stays out.
+    fn profile_b_balanced_fits_on_the_fast_gpu_alone() {
         let prefs = with(QualityPriority::Balanced, 32_768, prefs_b());
-        let plan = solve(&profile_b(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
+        let plan = solve_default(&profile_b(), &qwen4(), &prefs);
 
-        assert_eq!(plan.quant, "UD-Q4_K_XL");
-        assert_eq!(plan.tensor_overrides, vec![PLE_TO_CPU.to_owned()]);
-        assert_split(&plan, &[1.0, 0.0]);
-        assert_eq!(plan.gpu_layers, 41);
-    }
-
-    #[test]
-    fn profile_b_small_model_uses_only_the_fastest_gpu() {
-        let prefs = with(QualityPriority::MaxSpeed, 32_768, prefs_b());
-        let plan = solve(&profile_b(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
-
-        assert_eq!(plan.quant, "IQ3_M");
-        assert!(plan.tensor_overrides.is_empty());
-        assert_split(&plan, &[1.0, 0.0]);
-    }
-
-    #[test]
-    fn profile_b_dense_model_partially_offloads_whole_blocks() {
-        // Q4_K_M 42.5 GiB + 10 GiB KV vs 30 GiB of pooled VRAM: each block is
-        // 0.53 GiB weights + 0.125 GiB KV, so 35 blocks move to RAM.
-        let prefs = with(QualityPriority::Balanced, 32_768, prefs_b());
-        let plan = solve(&profile_b(), &dense_70b(), &prefs, &BaseFlags::default()).unwrap();
-
+        // Q4_K_M has the most bits per weight in the Balanced tier: 19.2 GiB
+        // of blocks plus 1 GiB of cache fits the 3090 Ti on its own.
         assert_eq!(plan.quant, "Q4_K_M");
-        assert_eq!(plan.gpu_layers, 45);
+        assert_eq!(plan.tensor_split, Some(vec![42, 0]));
+        assert_eq!(
+            plan.tensor_overrides,
+            vec![PLE_TO_CPU.to_owned()],
+            "the 41 GiB file is bigger than VRAM, so the Engram rule is emitted"
+        );
+        assert_within_budget(&plan);
+    }
+
+    #[test]
+    fn profile_b_dense_70b_offloads_whole_bottom_blocks() {
+        let prefs = with(QualityPriority::Balanced, 32_768, prefs_b());
+        let plan = solve_default(&profile_b(), &dense(&LLAMA_70B, DENSE_QUANTS), &prefs);
+
+        // Each block is 0.48 GiB of weights + 0.125 GiB of KV cache. The 3090 Ti
+        // holds 36, the 5060 Ti 10 plus the output layer; 34 stay on the CPU.
+        assert_eq!(plan.quant, "Q4_K_M");
+        assert_eq!(plan.gpu_layers, 47);
+        assert_eq!(plan.tensor_split, Some(vec![36, 11]));
         assert!(
             plan.tensor_overrides.is_empty(),
-            "no PLE or experts to move"
+            "no Engram table or experts to move"
         );
-        assert_split(&plan, &[0.75, 0.25]);
-        assert!(plan.memory.kv_cache_gpu_bytes < plan.memory.kv_cache_bytes);
-        assert!(plan.notes.iter().any(|n| n.contains("45 of 80 blocks")));
+        assert!(plan.memory.cache_on_gpu_bytes < plan.memory.cache_bytes);
+        assert!(plan.notes.iter().any(|n| n.contains("Blocks 0-33 of 80")));
+        assert_within_budget(&plan);
+    }
+
+    #[test]
+    fn profile_b_mtp_draft_layer_spills_onto_the_second_gpu() {
+        let prefs = Preferences {
+            mtp: true,
+            ..with(QualityPriority::Balanced, 32_768, prefs_b())
+        };
+        let plan = solve_default(&profile_b(), &qwen4(), &prefs);
+
+        // The draft layer's weights, cache and logits no longer fit beside
+        // the whole model on the 3090 Ti. All 40 blocks stay there; the
+        // output layer and the MTP block (2 llama.cpp layers) move to the
+        // 5060 Ti. No experts need to leave VRAM.
+        assert!(plan.mtp);
+        assert_eq!(plan.quant, "Q4_K_M");
+        assert_eq!(plan.gpu_layers, 42);
+        assert_eq!(plan.tensor_split, Some(vec![40, 2]));
+        assert_eq!(plan.tensor_overrides, vec![PLE_TO_CPU.to_owned()]);
+        assert_within_budget(&plan);
     }
 
     // ---- Profile C: Windows ARM64 laptop -----------------------------------
 
     #[test]
-    fn profile_c_runs_on_cpu_with_mmap_when_model_exceeds_70_percent_of_ram() {
+    fn profile_c_runs_on_cpu_with_mmap_when_ram_is_tight() {
         // 32 GiB RAM, Balanced headroom capped at 8 GiB → 24 GiB usable.
         let prefs = with(QualityPriority::Balanced, 32_768, Preferences::default());
-        let plan = solve(&profile_c(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
+        let plan = solve_default(&profile_c(), &qwen4(), &prefs);
 
-        assert_eq!(plan.quant, "UD-Q4_K_XL"); // 23 GiB + 0.6 GiB KV ≤ 24 GiB
+        assert_eq!(plan.quant, "Q4_K_M"); // about 22 GiB resident
         assert_eq!(plan.backend, Backend::Cpu);
         assert_eq!(plan.gpu_layers, 0);
         assert_eq!(plan.tensor_split, None);
-        assert!(plan.tensor_overrides.is_empty());
+        assert!(plan.tensor_overrides.is_empty(), "no GPU, so no -ot rules");
         assert_eq!(plan.threads, 10, "physical cores − 2");
-        assert!(plan.mmap_lazy_load, "23 GiB > 70% of 32 GiB");
+        assert!(
+            plan.mmap_lazy_load,
+            "40 GiB of weights incl. Engram > 70% of 32 GiB"
+        );
+        assert!(plan.memory.ple_on_disk);
+        assert_within_budget(&plan);
     }
 
     #[test]
-    fn profile_c_no_mmap_for_a_model_under_70_percent_of_ram() {
-        let prefs = with(QualityPriority::MaxSpeed, 32_768, Preferences::default());
-        let plan = solve(&profile_c(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
-        assert_eq!(plan.quant, "IQ3_M");
-        assert!(!plan.mmap_lazy_load, "17 GiB < 22.4 GiB");
+    fn profile_c_small_model_needs_no_mmap() {
+        let prefs = with(QualityPriority::Balanced, 32_768, Preferences::default());
+        let plan = solve_default(&profile_c(), &dense(&LLAMA_8B, DENSE_QUANTS), &prefs);
+        assert_eq!(plan.quant, "Q4_K_M");
+        assert!(!plan.mmap_lazy_load, "4.6 GiB of weights < 22.4 GiB");
     }
 
     #[test]
@@ -1227,29 +1740,35 @@ mod tests {
             ..BaseFlags::default()
         };
 
-        let plan = solve(&hw, &hybrid_moe(), &Preferences::default(), &base).unwrap();
+        let plan = solve(&hw, &qwen4(), &Preferences::default(), &base).unwrap();
 
         assert_eq!(plan.backend, Backend::Cpu);
         assert_eq!(plan.gpu_layers, 0);
         assert_eq!(
             plan.threads, 10,
-            "ARM64 thread rule overrides the benchmark"
+            "the ARM64 thread rule overrides the benchmark"
         );
     }
 
     #[test]
     fn profile_c_max_quality_falls_back_to_a_lighter_tier() {
         let prefs = with(QualityPriority::MaxQuality, 32_768, Preferences::default());
-        let plan = solve(&profile_c(), &hybrid_moe(), &prefs, &BaseFlags::default()).unwrap();
-        assert_eq!(plan.quant, "UD-Q4_K_XL");
-        assert!(plan.notes.iter().any(|n| n.contains("fell back")));
+        let plan = solve_default(&profile_c(), &qwen4(), &prefs);
+        // UD-Q5_K_XL needs about 25 GiB resident, over the 24 GiB budget.
+        assert_eq!(plan.quant, "Q4_K_M");
+        assert_eq!(plan.tier, QualityPriority::Balanced);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("from the Balanced tier"))
+        );
     }
 
     #[test]
     fn profile_c_reports_when_nothing_fits() {
         let err = solve(
             &profile_c(),
-            &dense_70b(),
+            &dense(&LLAMA_70B, DENSE_QUANTS),
             &Preferences::default(),
             &BaseFlags::default(),
         )
@@ -1261,25 +1780,48 @@ mod tests {
                 available_bytes,
             } => {
                 assert_eq!(quant, "Q4_K_M");
-                assert_eq!(needed_bytes, gib(42.5) + 10 * GIB);
+                assert!(
+                    needed_bytes > 48 * GIB,
+                    "39 GiB of weights + 10 GiB of KV cache"
+                );
                 assert_eq!(available_bytes, 24 * GIB);
             }
             other => panic!("unexpected error: {other}"),
         }
     }
 
-    // ---- input validation --------------------------------------------------
+    // ---- tier rules and validation -----------------------------------------
 
     #[test]
-    fn unknown_quant_labels_are_reported() {
-        let mut model = dense_70b();
-        for v in &mut model.variants {
-            v.label = "BF16".into();
-        }
+    fn max_speed_prefers_a_quant_that_fits_entirely_in_vram() {
+        let mut gpu = GpuInfo::new("NVIDIA GeForce RTX 5060 Ti", GpuVendor::Nvidia, 16 * GIB);
+        gpu.vram_free_bytes = Some(16 * GIB);
+        let hw = profile(
+            Os::Windows,
+            Arch::X86_64,
+            cpu("Ryzen", 8, 8, 16),
+            64,
+            vec![gpu],
+        );
+        let model = qwen4_with(&[("IQ3_M", 3.7), ("UD-IQ3_XXS", 3.1)]);
+        let prefs = with(QualityPriority::MaxSpeed, 32_768, Preferences::default());
+
+        let plan = solve_default(&hw, &model, &prefs);
+
+        // IQ3_M (16.4 GiB on the GPU) would need some experts in RAM;
+        // UD-IQ3_XXS (13.9 GiB) fits in the 14.5 GiB left after the margin and scratch.
+        assert_eq!(plan.quant, "UD-IQ3_XXS");
+        assert_eq!(plan.tensor_overrides, vec![PLE_TO_CPU.to_owned()]);
+        assert_within_budget(&plan);
+    }
+
+    #[test]
+    fn heavier_tiers_are_never_chosen() {
+        let prefs = with(QualityPriority::MaxSpeed, 32_768, Preferences::default());
         let err = solve(
             &profile_a(),
-            &model,
-            &Preferences::default(),
+            &dense(&LLAMA_70B, DENSE_QUANTS),
+            &prefs,
             &BaseFlags::default(),
         )
         .unwrap_err();
@@ -1288,8 +1830,8 @@ mod tests {
 
     #[test]
     fn mismatched_metadata_is_rejected() {
-        let mut model = dense_70b();
-        model.metadata.kv_heads_per_layer.pop();
+        let mut model = dense(&LLAMA_70B, DENSE_QUANTS);
+        model.metadata.blocks.pop();
         let err = solve(
             &profile_a(),
             &model,
@@ -1298,5 +1840,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SolverError::InvalidModel(_)), "{err}");
+    }
+
+    /// Checks the Qwen4 fixture against the real file when
+    /// `LLAMA_TUNER_TEST_QWEN4` points at any shard of unsloth's
+    /// `Qwen4-35B-A3B-UD-Q6_K_XL` GGUF.
+    #[test]
+    #[ignore = "needs the Qwen4 UD-Q6_K_XL GGUF; set LLAMA_TUNER_TEST_QWEN4"]
+    fn qwen4_fixture_matches_the_real_file() {
+        use crate::gguf::reader;
+        let path = std::env::var("LLAMA_TUNER_TEST_QWEN4").expect("set LLAMA_TUNER_TEST_QWEN4");
+        let model = reader::read_model(std::path::Path::new(&path)).unwrap();
+        let meta = ModelMetadata::from_gguf(&model.header).unwrap();
+        let weights = WeightBreakdown::from_tensors(&meta, &model.tensors).unwrap();
+        assert_eq!(meta, qwen4_metadata());
+        assert_eq!(weights, qwen4_measured_weights());
     }
 }

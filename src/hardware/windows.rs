@@ -3,7 +3,9 @@
 //! * DXGI lists every hardware display adapter, with its PCI vendor ID,
 //!   dedicated VRAM, and whether a monitor is attached. That beats WMI's
 //!   `Win32_VideoController.AdapterRAM`, a 32-bit field that tops out at 4 GiB.
-//! * `nvidia-smi` adds live total/free memory for NVIDIA cards.
+//!   DXGI also reports the OS's current VRAM budget for each adapter, which
+//!   drops as the desktop and other apps take VRAM, for every GPU vendor.
+//! * `nvidia-smi` replaces those figures with the driver's own for NVIDIA cards.
 //!
 //! DXGI is a system DLL and `nvidia-smi` ships with the NVIDIA driver, so this
 //! needs no PowerShell or other runtime.
@@ -12,8 +14,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ::windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3,
+    IDXGIFactory1,
 };
+use ::windows::core::Interface;
 use anyhow::{Context, Result, bail};
 
 use super::{GpuInfo, GpuVendor, HardwareProfile, merge_nvidia_smi, parse_nvidia_smi_csv};
@@ -76,9 +81,22 @@ fn dxgi_adapters() -> ::windows::core::Result<Vec<GpuInfo>> {
         let mut gpu = GpuInfo::new(name, vendor, desc.DedicatedVideoMemory as u64);
         // An adapter with at least one output has a monitor attached.
         gpu.drives_display = unsafe { adapter.EnumOutputs(0) }.is_ok();
+        gpu.vram_free_bytes = local_memory_budget(&adapter);
         gpus.push(gpu);
     }
     Ok(gpus)
+}
+
+/// VRAM this process could still use on `adapter`: the OS budget (total minus
+/// what other processes hold, less a little OS headroom) minus our own use.
+/// Needs `IDXGIAdapter3` (Windows 10 and later); `None` if unavailable.
+fn local_memory_budget(adapter: &IDXGIAdapter1) -> Option<u64> {
+    // `cast` is COM's QueryInterface: it asks the object for a newer interface.
+    let adapter3: IDXGIAdapter3 = adapter.cast().ok()?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: `info` is a live, writable struct of exactly the type DXGI fills in.
+    unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    Some(info.Budget.saturating_sub(info.CurrentUsage))
 }
 
 fn nvidia_smi() -> Result<Vec<GpuInfo>> {

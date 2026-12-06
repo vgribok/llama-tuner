@@ -1377,7 +1377,9 @@ pub fn solve(
                 })
             };
             let at_base = place_with(base_kv, &base_cache);
-            let at_half = half_kv.zip(half_cache.as_ref()).and_then(|(kv, c)| place_with(kv, c));
+            let at_half = half_kv
+                .zip(half_cache.as_ref())
+                .and_then(|(kv, c)| place_with(kv, c));
             match (at_base, at_half) {
                 (Some(b), Some(h)) if h.placement.host_reads < b.placement.host_reads => {
                     Some(Fit {
@@ -2388,7 +2390,10 @@ mod tests {
         // Trained for less than the floor: the trained context is all there is.
         assert_eq!(CODING_CONTEXT.steps(40_960), [40_960]);
         // Between offered sizes: the trained context is tried as well.
-        assert_eq!(CHAT_CONTEXT.steps(163_840), [163_840, 131_072, 65_536, 32_768]);
+        assert_eq!(
+            CHAT_CONTEXT.steps(163_840),
+            [163_840, 131_072, 65_536, 32_768]
+        );
     }
 
     #[test]
@@ -2403,7 +2408,8 @@ mod tests {
                     for priority in [QualityPriority::Auto, QualityPriority::MaxQuality] {
                         let prefs = with(priority, 0, base_prefs.clone());
                         let ctx = format!("{name} {priority:?} on {scenario}, {}", goal.purpose);
-                        let at = |c: u32| solve(&hw, m, &with(priority, c, base_prefs.clone()), &base);
+                        let at =
+                            |c: u32| solve(&hw, m, &with(priority, c, base_prefs.clone()), &base);
                         let steps = goal.steps(m.metadata.context_length);
                         let floor = *steps.last().unwrap();
                         let chosen = solve_auto_context(&hw, m, &prefs, &base, goal);
@@ -2434,7 +2440,11 @@ mod tests {
                                 && p.memory.host_reads_per_token
                                     <= floor_plan.memory.host_reads_per_token
                         };
-                        assert!(same(&plan), "{ctx}: {} tokens changed the plan", plan.context_tokens);
+                        assert!(
+                            same(&plan),
+                            "{ctx}: {} tokens changed the plan",
+                            plan.context_tokens
+                        );
                         // Longest: every longer step would change the plan.
                         for &c in steps.iter().filter(|&&c| c > plan.context_tokens) {
                             assert!(

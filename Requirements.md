@@ -75,8 +75,10 @@ Present a clean interactive TUI menu (using `dialoguer` or `inquire`) exposing:
      * `--tensor-split` ratios accounting for Windows display VRAM usage on primary GPUs.
      * `-ot` tensor offload rules (e.g., `per_layer_token_embd=CPU` for Engram models, or `blk\.(N..M)\.ffn_.*_exps\.=CPU` to spill top MoE expert layers into system DDR5 when VRAM is full).
      * `--load-mode mmap --lazy-mode on` when model + Engram exceeds physical RAM headroom (e.g., 32 GB ARM64 laptops).
-4. **Step 4 — Verification & Output:**
-   * Run a brief 128-token live validation check (or dry-run option) and print:
+4. **Step 4 — Measured Settings (with the real model):**
+   * Once the chosen quant is downloaded, run `llama-server` on 127.0.0.1 with the planned settings and with one setting changed at a time (cache type, micro-batch, threads, MTP draft length, llama.cpp's own placement), on a workload-shaped request; keep what measures faster by more than the run-to-run noise. The quant itself stays predicted: measuring it would mean downloading every file. See AGENTS.md, Trials.
+5. **Step 5 — Verification & Output:**
+   * Run the chosen settings live (the measured run above, or a brief 128-token check when trials are skipped, or a dry-run option) and print:
      * Estimated prefill (`pp`) and generation (`tg`) tokens/sec.
      * Exact `llama-server` CLI command.
      * Generated `start-llama-server.ps1` (Windows) and `start-llama-server.sh` (macOS/bash) scripts.

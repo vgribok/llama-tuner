@@ -19,7 +19,7 @@ use llama_tuner::solver::{
     self, BaseFlags, ContextGoal, Headroom, LaunchPlan, ModelCandidate, Preferences,
     QualityPriority, QuantVariant,
 };
-use llama_tuner::{bench, download, github, hf, paths, validate};
+use llama_tuner::{bench, download, github, hf, paths, trial, validate};
 use reqwest::blocking::Client;
 
 /// `llama-tuner` on its own runs `tune`, the command nearly every user
@@ -54,7 +54,12 @@ struct TuneArgs {
     /// Folder for the launcher script (default: the current folder).
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
-    /// Skip the 128-token live check (llama.cpp's memory check still runs).
+    /// Keep the planned settings instead of measuring alternatives with the
+    /// real model (a single run still checks that it loads).
+    #[arg(long)]
+    skip_trials: bool,
+    /// Do not start llama-server at all: no trials and no live check
+    /// (llama.cpp's memory estimate still runs).
     #[arg(long)]
     skip_live_check: bool,
 }
@@ -243,6 +248,9 @@ fn main() -> Result<()> {
             // Asking for a benchmark is consent to fetch the probe it needs.
             let mut session = Session::new(true)?;
             session.bootstrap(&build)?;
+            // Held until the end of this block: a sleeping machine would
+            // measure nothing useful.
+            let _awake = llama_tuner::awake::KeepAwake::new();
             let flags = session.benchmark(rerun, true)?;
             println!("Base flags: {}", describe_flags(&flags));
         }
@@ -253,8 +261,19 @@ fn main() -> Result<()> {
             build,
             yes,
             out,
+            skip_trials,
             skip_live_check,
-        }) => tune(model, knobs, build, yes, out, skip_live_check)?,
+        }) => tune(
+            model,
+            knobs,
+            build,
+            yes,
+            out,
+            Runs {
+                trials: !skip_trials && !skip_live_check,
+                live_check: !skip_live_check,
+            },
+        )?,
     }
     Ok(())
 }
@@ -280,7 +299,12 @@ fn inspect_remote(repo_id: &str, quant: Option<&str>, raw: bool) -> Result<()> {
         println!("  {:<14} {:>9}  {}", "(sidecar)", fmt_gib(f.size), f.path);
     }
     for f in &ggufs.other {
-        println!("  {:<14} {:>9}  {}", "(not a quant)", fmt_gib(f.size), f.path);
+        println!(
+            "  {:<14} {:>9}  {}",
+            "(not a quant)",
+            fmt_gib(f.size),
+            f.path
+        );
     }
     let chosen = match quant {
         Some(label) => ggufs
@@ -481,22 +505,26 @@ fn print_raw(model: &llama_tuner::gguf::reader::GgufModel) {
 // ---------------------------------------------------------------------------
 
 /// Models offered in the menu (Requirements §4).
+/// Popular models, from Hugging Face's most-downloaded GGUF repositories
+/// (December 2026), one per kind so the list covers dense, MoE, hybrid and
+/// large models. Any other repository can be typed in.
 const PRESETS: &[(&str, &str)] = &[
+    (
+        "Qwen3.8 27B (dense, hybrid attention, MTP)",
+        "unsloth/Qwen3.8-27B-GGUF",
+    ),
     (
         "Qwen4 35B-A3B (MoE, 1M context, MTP)",
         "unsloth/Qwen4-35B-A3B-GGUF",
     ),
-    ("Qwen3.5 35B-A3B (MoE)", "unsloth/Qwen3.5-35B-A3B-GGUF"),
-    ("Qwen3.5 9B (dense)", "unsloth/Qwen3.5-9B-GGUF"),
+    ("Gemma 4 26B-A4B (MoE)", "unsloth/gemma-4-26B-A4B-it-GGUF"),
+    ("Gemma 4 12B (dense)", "unsloth/gemma-4-12b-it-GGUF"),
+    ("Qwen3.5 9B (dense, small)", "unsloth/Qwen3.5-9B-GGUF"),
     ("GPT-OSS 20B (MoE)", "unsloth/gpt-oss-20b-GGUF"),
-    ("GPT-OSS 120B (MoE)", "unsloth/gpt-oss-120b-GGUF"),
+    ("GPT-OSS 120B (MoE, large)", "unsloth/gpt-oss-120b-GGUF"),
     (
-        "Granite 4.0 H Small (hybrid Mamba)",
-        "ibm-granite/granite-4.0-h-small-GGUF",
-    ),
-    (
-        "Granite 4.0 H Tiny (hybrid Mamba)",
-        "ibm-granite/granite-4.0-h-tiny-GGUF",
+        "Qwen3.8 Flash-Next (MoE, very large: 62 GiB and up)",
+        "unsloth/Qwen3.8-Flash-Next-GGUF",
     ),
 ];
 
@@ -1340,7 +1368,7 @@ fn tune(
     build: BuildArgs,
     yes: bool,
     out: Option<PathBuf>,
-    skip_live_check: bool,
+    runs: Runs,
 ) -> Result<()> {
     let mut session = Session::new(yes)?;
     print!("{}", session.hw);
@@ -1352,6 +1380,10 @@ fn tune(
     let target = load_target(&session.client, &source, knobs.quant.as_deref())?;
     let choices = choose_knobs(&session, &knobs, &target)?;
 
+    // From here on nothing waits for the user, so keep the machine from
+    // idling into sleep until `tune` returns (the guard is dropped then).
+    // A leading `_` keeps the value alive; a bare `_` would drop it at once.
+    let _awake = llama_tuner::awake::KeepAwake::new();
     println!("\nStep 1: llama.cpp");
     session.bootstrap(&build)?;
     println!("\nStep 2: benchmark");
@@ -1465,34 +1497,81 @@ fn tune(
         mmproj: mmproj_path.clone(),
         mmproj_on_cpu: mmproj_cpu,
     };
+    let log_dir = session.root.join("logs");
+    let timeout = Duration::from_secs(900);
+    let fit_exe = install.binary("llama-fit-params");
     let mut live = None;
-    let mut refitted = None;
-    if !skip_live_check {
-        let log = session.root.join("logs").join("live-check.log");
-        let timeout = Duration::from_secs(900);
+    if runs.trials {
+        println!("\nStep 5: measure settings with the real model");
+        println!(
+            "  Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes."
+        );
+        // A block, so the template's borrow of `plan` ends before `plan`
+        // is replaced with the measured one.
+        let outcome = {
+            let template = parts.spec(&plan);
+            let setup = trial::Setup {
+                template: &template,
+                fit_exe: &fit_exe,
+                model: &model_path,
+                log_dir: &log_dir,
+                load_timeout: timeout,
+            };
+            trial::run(
+                &setup,
+                &plan,
+                &session.hw,
+                &target.candidate.metadata,
+                &mut print_trial,
+            )
+        };
+        match outcome {
+            Ok(report) => {
+                for note in &report.summary {
+                    println!("  {note}");
+                }
+                let t = &report.measured.timed;
+                live = Some(validate::LiveResult {
+                    load_seconds: report.measured.load_seconds,
+                    prompt_tokens: t.prompt_tokens,
+                    prompt_per_second: t.prompt_per_second,
+                    generated_tokens: t.generated_tokens,
+                    generated_per_second: t.generated_per_second,
+                    draft: t.draft,
+                });
+                plan = report.plan;
+            }
+            Err(err) if !fitted => {
+                println!("  {err:#}");
+                println!("  Asking llama.cpp's fitter for a placement instead…");
+                let fit = validate::fit_placement(&fit_exe, &plan, &model_path)?;
+                validate::adopt(&mut plan, fit);
+                live = Some(validate::live_check(
+                    &parts.spec(&plan),
+                    &log_dir.join("live-check.log"),
+                    timeout,
+                )?);
+            }
+            Err(err) => return Err(err),
+        }
+    } else if runs.live_check {
+        let log = log_dir.join("live-check.log");
         match validate::live_check(&parts.spec(&plan), &log, timeout) {
             Ok(result) => live = Some(result),
             Err(err) if !fitted => {
                 println!("The planned placement did not run: {err:#}");
                 println!("Asking llama.cpp's fitter for a placement instead…");
-                let fit = validate::fit_placement(
-                    &install.binary("llama-fit-params"),
-                    &plan,
-                    &model_path,
-                )?;
-                let mut retry = plan.clone();
-                validate::adopt(&mut retry, fit);
-                live = Some(validate::live_check(&parts.spec(&retry), &log, timeout)?);
-                refitted = Some(retry);
+                let fit = validate::fit_placement(&fit_exe, &plan, &model_path)?;
+                validate::adopt(&mut plan, fit);
+                live = Some(validate::live_check(&parts.spec(&plan), &log, timeout)?);
             }
             Err(err) => return Err(err),
         }
     }
-    let plan = refitted.unwrap_or(plan);
     let spec = parts.spec(&plan);
     if let Some(r) = &live {
         println!(
-            "Live check: loaded in {:.0} s; prefill {:.0} tok/s ({} tokens), generation {:.1} tok/s ({} tokens)",
+            "Live run: loaded in {:.0} s; prefill {:.0} tok/s ({} tokens), generation {:.1} tok/s ({} tokens)",
             r.load_seconds,
             r.prompt_per_second,
             r.prompt_tokens,
@@ -1502,7 +1581,9 @@ fn tune(
         if let Some((drafted, accepted)) = r.draft {
             println!("  MTP drafts accepted: {accepted} of {drafted}");
         }
-        if let Some(tps) = plan.predicted_tps {
+        if !runs.trials
+            && let Some(tps) = plan.predicted_tps
+        {
             println!(
                 "  The plan predicted about {tps:.0} tok/s sustained. A 128-token check runs in the first few seconds, which on many machines are faster than what follows, before power or heat limits apply."
             );
@@ -1528,6 +1609,56 @@ fn tune(
         );
     }
     Ok(())
+}
+
+/// Which `llama-server` runs `tune` makes.
+#[derive(Clone, Copy)]
+struct Runs {
+    /// Measure alternative settings with the real model.
+    trials: bool,
+    /// At least check once that the model loads and runs.
+    live_check: bool,
+}
+
+/// One line per trial, as it finishes.
+fn print_trial(t: &trial::Trial) {
+    let what = match &t.outcome {
+        trial::Outcome::Measured(m) => format!(
+            "prefill {:>6.0} tok/s   generation {:>6.1} tok/s{}",
+            m.timed.prompt_per_second,
+            m.timed.generated_per_second,
+            m.timed
+                .draft
+                .filter(|&(n, _)| n > 0)
+                .map(|(n, a)| format!("   drafts accepted {:.0}%", a as f64 * 100.0 / n as f64))
+                .unwrap_or_default()
+        ),
+        trial::Outcome::Skipped(why) => format!("skipped: {why}"),
+        trial::Outcome::Failed(why) => {
+            format!("did not run: {}", why.lines().next().unwrap_or_default())
+        }
+        trial::Outcome::Interrupted(why) => format!("did not count: {why}"),
+    };
+    // A candidate's score against the planned runs either side of it, and
+    // the gain it needed; or why the comparison did not count.
+    let verdict = t
+        .verdict
+        .map(|v| {
+            if v.steady() {
+                format!(
+                    "   {:+.0}% (needs over +{:.0}%)",
+                    (v.score - 1.0) * 100.0,
+                    v.needed * 100.0
+                )
+            } else {
+                format!(
+                    "   not judged: the planned runs either side differed by {:.0}% in score",
+                    v.plan_spread * 100.0
+                )
+            }
+        })
+        .unwrap_or_default();
+    println!("  {:<34} {what}{verdict}", t.label);
 }
 
 /// The parts of a [`LaunchSpec`] that do not depend on the plan. A spec

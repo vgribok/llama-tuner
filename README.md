@@ -66,17 +66,97 @@ Run `llama-tuner` again whenever you change model, context or hardware; it rewri
 | 2. Benchmark | Downloads a 1.5 GB probe model (IBM Granite 3.3 2B) and tries thread counts, flash attention and cache types. It then measures how fast each GPU and the CPU read memory over sustained generation, which decides generation speed. | about 4 minutes, once per llama.cpp build and machine |
 | 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. | instant |
 | Download | Downloads the chosen quantization into the shared Hugging Face cache and checks its SHA-256. | depends on size and connection |
-| 4. Check | Asks llama.cpp for its own memory estimate of the plan. It then starts the server on 127.0.0.1 for a 128-token test. | under a minute for most models |
+| 4. Check | Asks llama.cpp for its own memory estimate of the plan, without loading the model. | seconds |
+| 5. Measure | Starts `llama-server` on 127.0.0.1 with the real model several times, each with one setting changed: cache format, prompt batch size, CPU threads (when part of the model runs on the CPU), how many tokens MTP drafts, and llama.cpp's own placement (when part of the model is in system RAM). Each run reads a code prompt of a few thousand tokens and generates a few hundred. The planned settings run again between every two candidates. Settings that measure faster than the plan are kept. | 5 to 15 minutes |
 | Launcher | Writes `start-llama-server.sh` or `.ps1` and prints settings for coding assistants. | instant |
 
-If llama.cpp's estimate shows the plan won't fit, or the test fails to load, llama-tuner switches to the placement llama.cpp's own fitter finds and tests that instead.
+The plan picks the quantization, because measuring that would mean downloading every file. Everything that can be tried on the downloaded file is measured instead.
+
+- **Noise and drift:** a machine's speed drifts as it runs, often downward as power or heat limits set in, and other work (a build, indexing, another model) slows it for a while. So each run answers three requests and keeps the best prefill and the best generation of the three, because other work only ever slows a request down. The planned settings run before and after every candidate, and a comparison counts only if those two runs agree. A setting is kept only if it beats them twice, each time by 6% plus however far the two runs differ. Candidates whose comparisons didn't count get another try a few minutes later. If one still can't be judged, the output says so, and running `tune` again on an idle machine will measure it.
+- **Sleep:** on mains power, `tune` keeps the computer from going to sleep while it works (the display may still turn off). On battery it sleeps as usual. Left idle, the development Mac dropped into a low-power state at a tenth of its speed and once slept through a run. A run the computer slept through anyway, for example because a laptop lid was closed, is discarded.
+- **Memory:** every setting is checked against llama.cpp's memory estimate before it runs.
+- **Fallbacks:** if llama.cpp's estimate shows the plan won't fit, llama-tuner first shortens a context it chose itself, then switches to the placement llama.cpp's own fitter finds.
+- **Skipping:** `--skip-trials` keeps the planned settings and runs the server once, to check that it loads. `--skip-live-check` doesn't start the server at all.
 
 ## Example
 
-This is a real run on a MacBook Pro with an M2 Max (96 GB), with the benchmark already done. Paths are shortened.
+This is a real run on a MacBook Pro with an M2 Max (96 GB), on mains power, with the benchmark already done and the model already downloaded. Paths are shortened. The planned settings stayed: no setting tried was faster by more than the noise.
 
 ```text
-EXAMPLE_OUTPUT_PLACEHOLDER
+$ llama-tuner unsloth/Qwen4-35B-A3B-GGUF --yes --out /tmp/lt-run6
+Platform : macos / aarch64
+CPU      : Apple M2 Max (12 physical cores, 8 performance, 12 logical)
+RAM      : 96.0 GiB total, 70.6 GiB available
+Backend  : Metal
+GPU 0    : Apple M2 Max [Apple], 72.0 GiB GPU-addressable (unified), 38 cores, ~400 GB/s, drives a display
+Reading the headers of 22 quant(s) of unsloth/Qwen4-35B-A3B-GGUF (no model download yet)…
+
+Step 1: llama.cpp
+llama.cpp b12977 (Metal build)
+
+Step 2: benchmark
+Using saved benchmark results: -t 6 -fa on -ctk f16 -ctv f16: prefill 1695 tok/s, generation 131.2 tok/s, score 1.000
+Memory speed during sustained generation: MTL0 111 GB/s, CPU 85 GB/s
+
+Step 3: plan
+
+Plan: UD-Q6_K_XL (6.69 bits per weight, Max Quality tier, 48.6 GiB file)
+  Speed        about 32 tok/s predicted for sustained generation early in a conversation (before MTP drafting)
+  Context      262144 tokens; cache 6.4 GiB (6.4 GiB on GPUs)
+  Apple M2 Max 42 layers, 35.7 GiB of 72.0 GiB usable
+  System RAM   0.5 GiB of 72.0 GiB usable; per-layer embeddings read from disk
+  Note: Auto chose UD-Q6_K_XL (6.69 bits per weight, about 32 tok/s predicted): the heaviest quant up to the Q6 class that fits in GPU memory and reaches 30 tok/s. Q8_0 (8.52 bits per weight, about 30 tok/s predicted) also fits, but it is above the Q6 class, where quality gains are small; use `--quant Q8_0` to choose it.
+  Note: The 20.3 GiB per-layer embedding table stays on disk and is read on demand, so it uses almost no RAM.
+  Note: The context is 262144 tokens, the most worth reserving for coding agents. `--context` sets another size.
+  Note: Sampling: the publisher's recommended settings from the file (temp 1, top-k 20, top-p 0.95), which llama.cpp applies unless your client sends its own.
+
+Step 4: check
+  llama.cpp estimate MTL0   34.4 GiB (weights 27641 MiB, cache 6652 MiB, compute 937 MiB)
+  llama.cpp estimate Host   20.9 GiB (weights 21267 MiB, cache 0 MiB, compute 175 MiB)
+  The plan fits llama.cpp's estimate.
+
+Step 5: measure settings with the real model
+  Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes.
+  planned settings                   prefill    774 tok/s   generation   54.6 tok/s   drafts accepted 74%
+  q8_0 cache                         prefill    745 tok/s   generation   56.8 tok/s   drafts accepted 74%   +1% (needs over +6%)
+  planned settings, again            prefill    777 tok/s   generation   55.3 tok/s   drafts accepted 74%
+  micro-batch 1024                   prefill    835 tok/s   generation   54.0 tok/s   drafts accepted 74%   +1% (needs over +6%)
+  planned settings, again            prefill    774 tok/s   generation   54.7 tok/s   drafts accepted 74%
+  micro-batch 2048                   prefill    852 tok/s   generation   55.1 tok/s   drafts accepted 74%   +3% (needs over +7%)
+  planned settings, again            prefill    768 tok/s   generation   56.5 tok/s   drafts accepted 74%
+  MTP drafts 1 token                 prefill    781 tok/s   generation   57.2 tok/s   drafts accepted 97%   +0% (needs over +7%)
+  planned settings, again            prefill    778 tok/s   generation   57.7 tok/s   drafts accepted 74%
+  MTP drafts 3 tokens                prefill    777 tok/s   generation   52.1 tok/s   drafts accepted 56%   -7% (needs over +6%)
+  planned settings, again            prefill    776 tok/s   generation   58.4 tok/s   drafts accepted 74%
+  no MTP drafting                    prefill    855 tok/s   generation   46.5 tok/s   -11% (needs over +6%)
+  planned settings, again            prefill    778 tok/s   generation   58.1 tok/s   drafts accepted 74%
+  Measured with this model here: prefill 776 tok/s and generation 58.4 tok/s with MTP drafting, with a 2139-token prompt, in the fastest of its runs (the one least slowed by other work). The plan's 31.6 tok/s is for sustained generation before drafting; each run here lasts seconds, and many machines are faster at first, before power or heat limits apply.
+  No setting tried was clearly faster than the planned settings, so they stay. A setting is kept only if it beats the planned runs either side of it twice, each time by more than 6% plus their own difference.
+  The planned settings generated 54.6 to 58.4 tok/s over 7 runs in 9 minutes (first 54.6, last 58.1).
+Live run: loaded in 4 s; prefill 776 tok/s (2139 tokens), generation 58.4 tok/s (307 tokens)
+  MTP drafts accepted: 183 of 246
+
+Wrote /tmp/lt-run6/start-llama-server.sh
+
+Command:
+  ~/.llama-tuner/bin/b12977/llama-server -m ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a5…/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf -c 262144 -ngl 42 -t 6 -fa on -ctk f16 -ctv f16 --fit off -np 4 --kv-unified -a Qwen4-35B-A3B-UD-Q6_K_XL --host 127.0.0.1 --port 9931 --cors-origins localhost --jinja --spec-type draft-mtp --spec-draft-n-max 2
+
+OpenAI-compatible endpoint: http://127.0.0.1:9931/v1   model: Qwen4-35B-A3B-UD-Q6_K_XL
+API key: any text, unless you set LLAMA_API_KEY for the server (then use that value).
+
+  Cline / Roo Code   API Provider "OpenAI Compatible", Base URL http://127.0.0.1:9931/v1, Model ID Qwen4-35B-A3B-UD-Q6_K_XL
+  Continue           in config.yaml:
+                       models:
+                         - name: Qwen4-35B-A3B-UD-Q6_K_XL
+                           provider: openai
+                           model: Qwen4-35B-A3B-UD-Q6_K_XL
+                           apiBase: http://127.0.0.1:9931/v1
+  Claude Code        ANTHROPIC_BASE_URL=http://127.0.0.1:9931 ANTHROPIC_MODEL=Qwen4-35B-A3B-UD-Q6_K_XL claude
+                     (llama-server serves the Anthropic Messages API at /v1/messages)
+
+Thinking follows the model's chat template. A request can turn it off with
+"reasoning_effort": "none" (or "chat_template_kwargs": {"enable_thinking": false})
+and cap it with "reasoning_budget_tokens": N.
 ```
 
 ## The choices
@@ -175,7 +255,7 @@ An agent can therefore skip thinking for a quick lookup and allow it for a hard 
 - MoE files converted before April 2024 (one tensor per expert) are refused, because current llama.cpp cannot load them.
 - Looped models, which run some blocks several times per token (for example Inkling-2-Mini), are refused for now. llama.cpp gives each pass its own cache and layer slot, and the planner does not model that yet.
 - Predicted speed gains between two quantizations are accurate for dense models, but too optimistic for small mixture-of-experts hybrids, where costs that don't grow with model size dominate.
-- Settings are chosen by arithmetic and a benchmark of a small stand-in model; the real model is run once, as a check. Measuring the settings on the real model is planned.
+- The quantization is chosen by arithmetic from the benchmark of a small stand-in model, because measuring it would mean downloading every (potentially huge) model file. The other settings are measured on the real model, one change at a time; settings that only pay off together are not tried.
 
 ## Development
 
@@ -188,7 +268,7 @@ cargo test
 cargo test -- --ignored   # with LLAMA_TUNER_TEST_GGUF / LLAMA_TUNER_TEST_QWEN4 pointing at local files
 ```
 
-The tests check the planner against the headers of ten real models in `testdata/models/`. They cover dense models, mixture-of-experts models, sliding-window attention, recurrent hybrids and DeepSeek-style compressed attention. Each file names the repository and commit it came from; regenerate one with:
+The tests check the planner against the headers of several real models in `testdata/models/`. They cover dense models, mixture-of-experts models, sliding-window attention, recurrent hybrids and DeepSeek-style compressed attention. Each file names the repository and commit it came from; regenerate one with:
 
 ```sh
 llama-tuner inspect --hf unsloth/Llama-3.1-8B-Instruct-GGUF --json > testdata/models/llama-3.1-8b.json

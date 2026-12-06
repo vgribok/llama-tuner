@@ -6,6 +6,7 @@
 //! here are part of the library's API, so the compiler does not flag them as
 //! dead code while `main.rs` only uses a few of them.)
 
+pub mod awake;
 pub mod bench;
 pub mod download;
 pub mod emitter;
@@ -15,4 +16,5 @@ pub mod hardware;
 pub mod hf;
 pub mod paths;
 pub mod solver;
+pub mod trial;
 pub mod validate;

@@ -8,6 +8,7 @@
 //!    margins finds llama.cpp's own placement, used as the fallback.
 //! 3. [`live_check`]: starts `llama-server` on 127.0.0.1 with the launcher's
 //!    command line, generates 128 tokens, and reports the measured speeds.
+//!    [`TestServer`] does the starting and timing, for `trial.rs` too.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -301,102 +302,175 @@ fn log_tail(path: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// A `llama-server` started for a check or a trial: the launcher's command
+/// line on a free loopback port, with the model loaded. Dropping it stops
+/// the server.
+pub struct TestServer {
+    guard: ServerGuard,
+    client: reqwest::blocking::Client,
+    base: String,
+    log: std::path::PathBuf,
+    pub load_seconds: f64,
+}
+
+/// What one request measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timed {
+    pub prompt_tokens: u64,
+    pub prompt_per_second: f64,
+    pub generated_tokens: u64,
+    pub generated_per_second: f64,
+    /// MTP drafts proposed and accepted, if speculative decoding ran.
+    pub draft: Option<(u64, u64)>,
+}
+
+impl TestServer {
+    pub fn start(spec: &LaunchSpec, log: &Path, load_timeout: Duration) -> Result<Self> {
+        let port = free_port()?;
+        let spec = LaunchSpec {
+            port,
+            ..spec.clone()
+        };
+        if let Some(dir) = log.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+        let err = out.try_clone()?;
+        let started = Instant::now();
+        let child = Command::new(&spec.server)
+            .args(emitter::server_args(&spec))
+            // Checks must not inherit a key: they talk to the server without one.
+            .env_remove("LLAMA_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .with_context(|| format!("starting {}", spec.server.display()))?;
+        let mut guard = ServerGuard(child);
+
+        // Loopback traffic must not go through an HTTP proxy from the environment.
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(900))
+            .build()?;
+        let base = format!("http://{HOST}:{port}");
+
+        loop {
+            if let Some(status) = guard.0.try_wait()? {
+                bail!(
+                    "llama-server exited ({status}) while loading the model:\n{}",
+                    log_tail(log, 25)
+                );
+            }
+            if started.elapsed() > load_timeout {
+                bail!(
+                    "llama-server did not finish loading within {} s:\n{}",
+                    load_timeout.as_secs(),
+                    log_tail(log, 25)
+                );
+            }
+            // 503 while loading, 200 once ready.
+            if client
+                .get(format!("{base}/health"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(Self {
+            guard,
+            client,
+            base,
+            log: log.to_owned(),
+            load_seconds: started.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Reads `prompt` and generates exactly `n_predict` tokens (end of text
+    /// is ignored, so every trial does the same work), with no reuse of an
+    /// earlier prompt's cache.
+    pub fn complete(&self, prompt: &str, n_predict: u32) -> Result<Timed> {
+        let response = self
+            .client
+            .post(format!("{}/completion", self.base))
+            .json(&json!({
+                "prompt": prompt,
+                "n_predict": n_predict,
+                "ignore_eos": true,
+                "cache_prompt": false,
+                "temperature": 0.0,
+            }))
+            .send()
+            .context("sending a test prompt")?;
+        if !response.status().is_success() {
+            bail!(
+                "test generation failed: HTTP {}:\n{}",
+                response.status(),
+                log_tail(&self.log, 15)
+            );
+        }
+        let t = response
+            .json::<Completion>()
+            .context("parsing the test generation")?
+            .timings;
+        Ok(Timed {
+            prompt_tokens: t.prompt_n,
+            prompt_per_second: t.prompt_per_second,
+            generated_tokens: t.predicted_n,
+            generated_per_second: t.predicted_per_second,
+            draft: t.draft_n.zip(t.draft_n_accepted),
+        })
+    }
+
+    /// How many tokens the model's tokenizer makes of `text`.
+    pub fn count_tokens(&self, text: &str) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Tokens {
+            tokens: Vec<serde_json::Value>,
+        }
+        let tokens: Tokens = self
+            .client
+            .post(format!("{}/tokenize", self.base))
+            .json(&json!({ "content": text }))
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .context("tokenizing a test prompt")?
+            .json()?;
+        Ok(tokens.tokens.len())
+    }
+
+    /// Stops the server now rather than when the value goes out of scope.
+    pub fn stop(self) {
+        drop(self.guard);
+    }
+}
+
 /// Starts the server exactly as the launcher would (on a free port), waits
 /// for the model to load, and times a 128-token generation.
 pub fn live_check(spec: &LaunchSpec, log: &Path, load_timeout: Duration) -> Result<LiveResult> {
-    let port = free_port()?;
-    let spec = LaunchSpec {
-        port,
-        ..spec.clone()
-    };
-    if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let err = out.try_clone()?;
-    let started = Instant::now();
-    let child = Command::new(&spec.server)
-        .args(emitter::server_args(&spec))
-        // The check must not inherit a key: it talks to the server without one.
-        .env_remove("LLAMA_API_KEY")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .spawn()
-        .with_context(|| format!("starting {}", spec.server.display()))?;
-    let mut guard = ServerGuard(child);
-
-    // Loopback traffic must not go through an HTTP proxy from the environment.
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(600))
-        .build()?;
-    let base = format!("http://{HOST}:{port}");
-
-    loop {
-        if let Some(status) = guard.0.try_wait()? {
-            bail!(
-                "llama-server exited ({status}) while loading the model:\n{}",
-                log_tail(log, 25)
-            );
-        }
-        if started.elapsed() > load_timeout {
-            bail!(
-                "llama-server did not finish loading within {} s:\n{}",
-                load_timeout.as_secs(),
-                log_tail(log, 25)
-            );
-        }
-        // 503 while loading, 200 once ready.
-        if client
-            .get(format!("{base}/health"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .is_ok_and(|r| r.status().is_success())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    let load_seconds = started.elapsed().as_secs_f64();
-
-    // About 400 prompt tokens, so prefill speed is measured on real work.
-    let prompt =
-        "The history of computing spans mechanical calculators, vacuum tubes, transistors, \
-                  integrated circuits and the networked machines of today. "
-            .repeat(16)
-            + "Summarise this history in one paragraph.";
-    let response = client
-        .post(format!("{base}/completion"))
-        .json(&json!({
-            "prompt": prompt,
-            "n_predict": 128,
-            "ignore_eos": true,
-            "cache_prompt": false,
-            "temperature": 0.0,
-        }))
-        .send()
-        .context("sending the test prompt")?;
-    if !response.status().is_success() {
-        bail!(
-            "test generation failed: HTTP {}:\n{}",
-            response.status(),
-            log_tail(log, 15)
-        );
-    }
-    let t = response
-        .json::<Completion>()
-        .context("parsing the test generation")?
-        .timings;
-    drop(guard);
+    let server = TestServer::start(spec, log, load_timeout)?;
+    let t = server.complete(&short_prompt(), 128)?;
+    let load_seconds = server.load_seconds;
+    server.stop();
     Ok(LiveResult {
         load_seconds,
-        prompt_tokens: t.prompt_n,
+        prompt_tokens: t.prompt_tokens,
         prompt_per_second: t.prompt_per_second,
-        generated_tokens: t.predicted_n,
-        generated_per_second: t.predicted_per_second,
-        draft: t.draft_n.zip(t.draft_n_accepted),
+        generated_tokens: t.generated_tokens,
+        generated_per_second: t.generated_per_second,
+        draft: t.draft,
     })
+}
+
+/// About 400 tokens of prose and an instruction.
+pub fn short_prompt() -> String {
+    "The history of computing spans mechanical calculators, vacuum tubes, transistors, \
+     integrated circuits and the networked machines of today. "
+        .repeat(16)
+        + "Summarise this history in one paragraph."
 }
 
 #[cfg(test)]

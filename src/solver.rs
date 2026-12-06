@@ -129,6 +129,20 @@ pub const CODING_SPEED_FLOOR_TPS: u32 = 30;
 /// tokens per second; 15 leaves room for a model that thinks first.
 pub const CHAT_SPEED_FLOOR_TPS: u32 = 15;
 
+/// A plan below this share of the workload's speed floor is too slow to
+/// tune: the tuner says so before downloading and asks whether to choose
+/// another model, and the trials stop after the first run. The settings
+/// the trials vary (cache type, micro-batch, threads, MTP draft length)
+/// move speed by tens of percent, so a plan under half the floor stays
+/// under it whatever they find; only a lighter quant or a smaller model
+/// closes the gap. Where to draw the line is the developer's call.
+pub const FAR_BELOW_FLOOR: f64 = 0.5;
+
+/// Bits per weight of a Q4_K_M quant (4.89 for Llama 3 8B, llama.cpp's
+/// quantize README): the reference for turning bytes per token into a
+/// parameter count when suggesting a smaller model.
+const REFERENCE_BPW: f64 = 4.89;
+
 /// Keeps per-layer token embeddings (Engram / PLE tables) in system RAM.
 ///
 /// Current llama.cpp always keeps input-layer tensors on the CPU, so this rule
@@ -405,6 +419,8 @@ pub struct ModelCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceEstimate {
     pub name: String,
+    /// llama.cpp's name for the device, e.g. `CUDA1`, once known.
+    pub backend_device: Option<String>,
     /// llama.cpp layers on this GPU (its entry in `--tensor-split`).
     pub layers: u32,
     pub planned_bytes: u64,
@@ -429,6 +445,9 @@ pub struct MemoryEstimate {
     /// memory (or on a CPU-only machine, where everything is in RAM anyway
     /// and this counts every read).
     pub host_reads_per_token: u64,
+    /// Bytes each generated token reads on every device together, as in
+    /// the speed prediction.
+    pub reads_per_token: u64,
 }
 
 /// The solver's answer: which quant to download and how to place it.
@@ -649,7 +668,7 @@ fn attention_cache_bytes(meta: &ModelMetadata, kv_heads: u32, cells: u64, kv: Kv
 }
 
 /// The MTP draft context keeps its own cache: one attention layer per MTP block.
-fn mtp_cache_bytes(meta: &ModelMetadata, context_tokens: u32, kv: KvCacheType) -> u64 {
+pub fn mtp_cache_bytes(meta: &ModelMetadata, context_tokens: u32, kv: KvCacheType) -> u64 {
     let kv_heads =
         meta.blocks
             .iter()
@@ -1417,6 +1436,11 @@ pub fn solve(
             available_bytes: budget.total_usable(),
         });
     };
+    // The fastest quant that fits, for when even the chosen one is far too slow.
+    let fastest = fits
+        .iter()
+        .filter_map(|f| Some((f.tps?, f.candidate.variant.label.clone(), f.candidate.bpw)))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     // `swap_remove` moves the chosen element out of the vector (no clone);
     // the order of the rest no longer matters.
     let Fit {
@@ -1462,6 +1486,41 @@ pub fn solve(
         ));
     }
     notes.extend(auto_note);
+    let reads_per_token = p.device_reads.iter().sum::<u64>() + p.host_reads;
+    if let Some(tps) = predicted_tps {
+        let floor = prefs.speed_floor_tps;
+        let best = tps
+            * if mtp {
+                f64::from(1 + MTP_DRAFT_TOKENS)
+            } else {
+                1.0
+            };
+        if best < FAR_BELOW_FLOOR * f64::from(floor) {
+            let mut note = format!(
+                "About {tps:.1} tok/s predicted is under half of the {floor} tok/s this workload aims for{}.",
+                if mtp {
+                    ", even if every MTP draft were accepted"
+                } else {
+                    ""
+                }
+            );
+            if let Some((t, label, bpw)) = &fastest
+                && *label != chosen.variant.label
+            {
+                note.push_str(&format!(
+                    " The fastest quant that fits, {label} ({bpw:.2} bits per weight), is predicted at about {t:.1} tok/s{}.",
+                    if *bpw < AUTO_MIN_BPW {
+                        "; below 4 bits quality drops steeply"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            note.push(' ');
+            note.push_str(&reach_floor_note(reads_per_token, tps, floor));
+            notes.push(note);
+        }
+    }
     if kv != base_kv {
         let effect = if !fits_with_base_kv {
             "fit"
@@ -1527,6 +1586,7 @@ pub fn solve(
         .zip(p.device_layers.iter().zip(&p.device_bytes))
         .map(|(d, (&layers, &planned_bytes))| DeviceEstimate {
             name: d.name.clone(),
+            backend_device: hw.gpus[d.gpu_index].backend_device.clone(),
             layers,
             planned_bytes,
             usable_bytes: d.usable_bytes,
@@ -1563,10 +1623,124 @@ pub fn solve(
             cache_bytes: fp.cache_bytes(),
             cache_on_gpu_bytes: p.cache_on_gpu,
             host_reads_per_token: p.host_reads,
+            reads_per_token,
             ple_on_disk: p.host.ple_lazy,
         },
         notes,
     })
+}
+
+/// A first guess at how a model would run here, for the model menu, from
+/// two figures that need no download: the billions of weights llama.cpp
+/// loads and the billions each generated token reads. At Q4_K_M's bits per
+/// weight, the weights fill the GPUs fastest first and then system RAM, as
+/// the solver places them, and a token's reads split the same way, each
+/// part at that memory's measured speed. The cache is left out, and a
+/// mixture-of-experts model that spills reads less from RAM than this
+/// assumes (the solver moves its rarely read experts there first), so it
+/// is a guide for choosing, not a plan; the plan reads the chosen files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sketch {
+    pub weight_bytes: u64,
+    /// The weights fit in the memory the default headroom leaves.
+    pub fits: bool,
+    /// They fit in GPU memory alone (always false without a usable GPU).
+    pub on_gpu: bool,
+    /// Generation speed early in a conversation, without MTP drafting;
+    /// `None` without measured bandwidth for the memory it reads.
+    pub tps: Option<f64>,
+}
+
+pub fn sketch(hw: &HardwareProfile, base: &BaseFlags, weights_b: f64, read_b: f64) -> Sketch {
+    // Windows ARM64 never offloads (AGENTS.md), so its GPU holds nothing.
+    let backend = if hw.os == Os::Windows && hw.arch == Arch::Aarch64 {
+        Backend::Cpu
+    } else {
+        hw.backend
+    };
+    let budget = memory_budget(hw, backend, &Preferences::default());
+    let bytes = |billions: f64| (billions * 1e9 * REFERENCE_BPW / 8.0) as u64;
+    let weight_bytes = bytes(weights_b).max(1);
+    let read_bytes = bytes(read_b) as f64;
+    let mut gpus: Vec<(u64, Option<u32>)> = budget
+        .devices
+        .iter()
+        .map(|d| {
+            (
+                d.usable_bytes.saturating_sub(COMPUTE_SCRATCH_BYTES),
+                base.bandwidth.gpu(hw, d.gpu_index),
+            )
+        })
+        .collect();
+    gpus.sort_by_key(|&(_, gbps)| std::cmp::Reverse(gbps.unwrap_or(0)));
+
+    let mut left = weight_bytes;
+    let mut seconds = Some(0.0);
+    let mut read_at = |share_bytes: u64, gbps: Option<u32>| {
+        let share = share_bytes as f64 / weight_bytes as f64;
+        seconds = seconds
+            .zip(gbps.filter(|&g| g > 0))
+            .map(|(s, g)| s + share * read_bytes / (f64::from(g) * 1e9));
+    };
+    for (cap, gbps) in gpus {
+        let here = left.min(cap);
+        if here > 0 {
+            left -= here;
+            read_at(here, gbps);
+        }
+    }
+    // With unified memory the GPU's share comes out of the same RAM.
+    let ram = if budget.unified_memory {
+        budget.ram_usable_bytes.saturating_sub(weight_bytes - left)
+    } else {
+        budget.ram_usable_bytes
+    };
+    if left > 0 {
+        read_at(left, base.bandwidth.cpu);
+    }
+    Sketch {
+        weight_bytes,
+        fits: left <= ram,
+        on_gpu: left == 0 && !budget.devices.is_empty(),
+        tps: seconds.filter(|&s| s > 0.0).map(|s| 1.0 / s),
+    }
+}
+
+/// The fastest `plan` could generate early in a conversation: its
+/// prediction, times the most tokens one MTP step can yield (every drafted
+/// token accepted, plus the one the model generates itself). `None`
+/// without a prediction.
+pub fn best_case_tps(plan: &LaunchPlan) -> Option<f64> {
+    let drafted = if plan.mtp { plan.spec_draft_max } else { 0 };
+    plan.predicted_tps.map(|t| t * f64::from(1 + drafted))
+}
+
+/// Whether `plan` cannot reach [`FAR_BELOW_FLOOR`] of `floor` tokens per
+/// second even in the best case.
+pub fn far_below_floor(plan: &LaunchPlan, floor: u32) -> bool {
+    best_case_tps(plan).is_some_and(|t| t < FAR_BELOW_FLOOR * f64::from(floor))
+}
+
+/// What would reach `floor` tokens per second on this machine, from a plan
+/// that reads `reads_per_token` bytes per generated token at `tps`.
+/// Generation is bound by memory bandwidth, so the bytes per token that
+/// reach the floor are the plan's scaled by `tps / floor`; at Q4_K_M's
+/// bits per weight that is a parameter count.
+pub fn reach_floor_note(reads_per_token: u64, tps: f64, floor: u32) -> String {
+    if reads_per_token == 0 || tps <= 0.0 || floor == 0 {
+        return "A lighter quant or a smaller model would be faster.".to_owned();
+    }
+    let bytes = reads_per_token as f64 * tps / f64::from(floor);
+    let billions = bytes * 8.0 / REFERENCE_BPW / 1e9;
+    let params = if billions < 10.0 {
+        format!("{billions:.1}")
+    } else {
+        format!("{billions:.0}")
+    };
+    format!(
+        "To reach {floor} tok/s here, a model can read at most about {:.1} GB per generated token: a dense model of up to about {params} billion parameters, or a mixture-of-experts model with up to about {params} billion active parameters, at Q4_K_M (about {REFERENCE_BPW:.1} bits per weight).",
+        bytes / 1e9
+    )
 }
 
 /// The variants the priority allows, tier by tier in fallback order, each
@@ -1742,8 +1916,13 @@ fn auto_pick(fits: &[Fit], floor: u32, has_gpu: bool) -> Option<(usize, String)>
             (gain - 1.0) * 100.0,
             (NOTICEABLE_SPEEDUP - 1.0) * 100.0
         );
-        if !fast(&fits[index]) {
+        if fast(&fits[first]) && !fast(&fits[index]) {
+            // Within 20% of a quant that reaches the floor.
             note.push_str(&format!(" It falls a little short of {floor} tok/s."));
+        } else if !fast(&fits[first]) {
+            note.push_str(&format!(
+                " No quant from 4 bits up to the Q6 class is predicted to reach {floor} tok/s here."
+            ));
         }
     }
 
@@ -1999,6 +2178,18 @@ mod tests {
         (
             "qwen3.8-27b",
             include_str!("../testdata/models/qwen3.8-27b.json"),
+        ),
+        (
+            "gemma-4-26b-a4b",
+            include_str!("../testdata/models/gemma-4-26b-a4b.json"),
+        ),
+        (
+            "gemma-4-12b",
+            include_str!("../testdata/models/gemma-4-12b.json"),
+        ),
+        (
+            "qwen3.8-flash-next",
+            include_str!("../testdata/models/qwen3.8-flash-next.json"),
         ),
     ];
 
@@ -3303,5 +3494,91 @@ mod tests {
         let m = model("qwen4-35b-a3b");
         assert_eq!(meta, m.metadata);
         assert_eq!(weights, variant(m, "UD-Q6_K_XL").weights);
+    }
+
+    #[test]
+    fn a_plan_far_below_the_floor_says_so_before_the_download() {
+        // Over every fixture, machine and workload: the note appears exactly
+        // when even the best case (every MTP draft accepted) is under half
+        // the floor, and it says what would reach the floor.
+        let (mut flagged, mut clear) = (0, 0);
+        for (scenario, hw, prefs, base) in scenarios() {
+            for (name, m) in all_models() {
+                for (floor, mtp) in [
+                    (CODING_SPEED_FLOOR_TPS, true),
+                    (CHAT_SPEED_FLOOR_TPS, false),
+                ] {
+                    let prefs = Preferences {
+                        speed_floor_tps: floor,
+                        mtp,
+                        ..prefs.clone()
+                    };
+                    let Ok(plan) = solve(&hw, m, &prefs, &base) else {
+                        continue;
+                    };
+                    let noted = plan.notes.iter().find(|n| n.contains("under half of the"));
+                    let far = far_below_floor(&plan, floor);
+                    assert_eq!(
+                        noted.is_some(),
+                        far,
+                        "{scenario}, {name}, {floor} tok/s: {:?}",
+                        plan.notes
+                    );
+                    if let (Some(t), Some(best)) = (plan.predicted_tps, best_case_tps(&plan)) {
+                        let steps = if plan.mtp { 1 + plan.spec_draft_max } else { 1 };
+                        assert!((best - t * f64::from(steps)).abs() < 1e-9);
+                    }
+                    if let Some(note) = noted {
+                        assert!(
+                            note.contains(&format!("To reach {floor} tok/s here")),
+                            "{note}"
+                        );
+                        flagged += 1;
+                    } else if plan.predicted_tps.is_some() {
+                        clear += 1;
+                    }
+                }
+            }
+        }
+        // Both cases occur, so the check above is not vacuous.
+        assert!(flagged > 0 && clear > 0, "{flagged} flagged, {clear} clear");
+    }
+
+    #[test]
+    fn what_reaches_the_floor_follows_from_the_bytes_read() {
+        // 10 GB per token at 6 tok/s is 60 GB/s; at 15 tok/s that allows
+        // 4 GB per token, which at 4.89 bits per weight is 6.5 billion weights.
+        let note = reach_floor_note(10_000_000_000, 6.0, 15);
+        assert!(note.contains("about 4.0 GB per generated token"), "{note}");
+        assert!(note.contains("about 6.5 billion"), "{note}");
+        // Without the figures it still says something true.
+        assert!(reach_floor_note(0, 6.0, 15).contains("smaller model"));
+    }
+
+    #[test]
+    fn the_menu_sketch_is_measured_bandwidth_over_bytes_read() {
+        let read = |billions: f64| billions * 1e9 * REFERENCE_BPW / 8.0;
+        // CPU only (Profile C): everything is read from RAM at the CPU's speed.
+        let c = profile_c();
+        let cpu = measured(&[], Some(60));
+        let s = sketch(&c, &cpu, 9.0, 8.0);
+        assert!(s.fits && !s.on_gpu);
+        assert!((s.tps.unwrap() - 60e9 / read(8.0)).abs() < 1e-6);
+        // More weights than the RAM the headroom leaves do not fit.
+        let budget = memory_budget(&c, Backend::Cpu, &Preferences::default());
+        let too_many = (budget.ram_usable_bytes as f64 * 8.0 / REFERENCE_BPW / 1e9) * 1.05;
+        assert!(!sketch(&c, &cpu, too_many, 6.0).fits);
+        // Two GPUs (Profile B): a model that fits the fastest GPU runs at its
+        // speed; one that spills is slower than one that does not.
+        let b = profile_b();
+        let gpus = measured(&[("CUDA0", 800), ("CUDA1", 355)], Some(60));
+        let small = sketch(&b, &gpus, 9.0, 8.0);
+        assert!(small.on_gpu);
+        assert!((small.tps.unwrap() - 800e9 / read(8.0)).abs() < 1e-6);
+        let big = sketch(&b, &gpus, 120.0, 6.0);
+        assert!(big.fits && !big.on_gpu);
+        assert!(big.tps.unwrap() < 800e9 / read(6.0));
+        // No measured bandwidth, no speed.
+        assert!(sketch(&c, &BaseFlags::default(), 9.0, 8.0).tps.is_none());
     }
 }

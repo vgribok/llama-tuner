@@ -14,7 +14,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use llama_tuner::emitter::{self, LaunchSpec, Shell, Workload};
 use llama_tuner::gguf::reader::{GgufModel, read_model};
 use llama_tuner::gguf::{ModelMetadata, WeightBreakdown};
-use llama_tuner::hardware::{self, GIB, HardwareProfile, fmt_gib};
+use llama_tuner::hardware::{self, GIB, HardwareProfile, MIB, fmt_gib};
+use llama_tuner::presets::{self, PRESETS};
 use llama_tuner::solver::{
     self, BaseFlags, ContextGoal, Headroom, LaunchPlan, ModelCandidate, Preferences,
     QualityPriority, QuantVariant,
@@ -505,29 +506,6 @@ fn print_raw(model: &llama_tuner::gguf::reader::GgufModel) {
 // ---------------------------------------------------------------------------
 
 /// Models offered in the menu (Requirements §4).
-/// Popular models, from Hugging Face's most-downloaded GGUF repositories
-/// (December 2026), one per kind so the list covers dense, MoE, hybrid and
-/// large models. Any other repository can be typed in.
-const PRESETS: &[(&str, &str)] = &[
-    (
-        "Qwen3.8 27B (dense, hybrid attention, MTP)",
-        "unsloth/Qwen3.8-27B-GGUF",
-    ),
-    (
-        "Qwen4 35B-A3B (MoE, 1M context, MTP)",
-        "unsloth/Qwen4-35B-A3B-GGUF",
-    ),
-    ("Gemma 4 26B-A4B (MoE)", "unsloth/gemma-4-26B-A4B-it-GGUF"),
-    ("Gemma 4 12B (dense)", "unsloth/gemma-4-12b-it-GGUF"),
-    ("Qwen3.5 9B (dense, small)", "unsloth/Qwen3.5-9B-GGUF"),
-    ("GPT-OSS 20B (MoE)", "unsloth/gpt-oss-20b-GGUF"),
-    ("GPT-OSS 120B (MoE, large)", "unsloth/gpt-oss-120b-GGUF"),
-    (
-        "Qwen3.8 Flash-Next (MoE, very large: 62 GiB and up)",
-        "unsloth/Qwen3.8-Flash-Next-GGUF",
-    ),
-];
-
 /// State shared by the steps of one run.
 struct Session {
     hw: HardwareProfile,
@@ -983,15 +961,49 @@ fn select<T: Copy>(question: &str, options: &[(&str, T)], default: usize) -> Res
     Ok(options[i].1)
 }
 
-fn choose_model(session: &Session) -> Result<Source> {
+/// The model menu. With the benchmark's results (`base`), each preset says
+/// whether it fits this machine and about how fast it would run, and the
+/// menu starts on one that runs well here ([`presets::starting_choice`]).
+fn choose_model(session: &Session, base: Option<&BaseFlags>) -> Result<Source> {
     if !session.interactive {
         bail!("name a model: a Hugging Face repository (ORG/NAME) or a local .gguf file");
     }
-    let mut repos: Vec<String> = PRESETS.iter().map(|(_, repo)| (*repo).to_owned()).collect();
+    let unmeasured = BaseFlags::default();
+    let base = base.unwrap_or(&unmeasured);
+    let sketches: Vec<solver::Sketch> = PRESETS
+        .iter()
+        .map(|p| solver::sketch(&session.hw, base, p.weights_b, p.read_b))
+        .collect();
+    let has_gpu = sketches.iter().any(|s| s.on_gpu);
+    let mut repos: Vec<String> = PRESETS.iter().map(|p| p.repo.to_owned()).collect();
     let mut labels: Vec<String> = PRESETS
         .iter()
-        .map(|(label, repo)| format!("{label}  [{repo}]"))
+        .zip(&sketches)
+        .map(|(p, s)| {
+            let here = if !s.fits {
+                " (too large for this computer)".to_owned()
+            } else if let Some(t) = s.tps {
+                let slow = if t < solver::FAR_BELOW_FLOOR * f64::from(solver::CHAT_SPEED_FLOOR_TPS)
+                {
+                    ", too slow here"
+                } else if has_gpu && !s.on_gpu {
+                    ", partly in system RAM"
+                } else {
+                    ""
+                };
+                format!(" (about {t:.0} tok/s{slow})")
+            } else {
+                String::new()
+            };
+            format!("{}{here}  [{}]", p.label, p.repo)
+        })
         .collect();
+    if sketches.iter().any(|s| s.tps.is_some()) {
+        println!(
+            "\nSpeeds below are rough guides for 4- to 5-bit quants, from this machine's measured memory speed, early in a conversation and before MTP drafting. The plan checks the real files."
+        );
+    }
+    let start = presets::starting_choice(&sketches, solver::CHAT_SPEED_FLOOR_TPS);
     let mut cached: Vec<String> = session
         .cache
         .local_ggufs()
@@ -1007,7 +1019,9 @@ fn choose_model(session: &Session) -> Result<Source> {
     }
     labels.push("Another Hugging Face repository…".into());
     labels.push("A local GGUF file…".into());
-    let picked = inquire::Select::new("Model:", labels.clone()).prompt()?;
+    let picked = inquire::Select::new("Model:", labels.clone())
+        .with_starting_cursor(start)
+        .prompt()?;
     let i = labels
         .iter()
         .position(|l| *l == picked)
@@ -1373,56 +1387,93 @@ fn tune(
     let mut session = Session::new(yes)?;
     print!("{}", session.hw);
 
-    let source = match model {
-        Some(text) => parse_source(&text)?,
-        None => choose_model(&session)?,
+    let mut source = model.as_deref().map(parse_source).transpose()?;
+    // Choosing from the menu: measure this machine first, so the menu can
+    // say which models fit it and how fast they would run.
+    let mut base = None;
+    if source.is_none() && session.interactive {
+        base = Some(measure_machine(&mut session, &build)?);
+    }
+
+    // Until a model is taken: a model far too slow here is caught before
+    // its download, and the menu comes back.
+    let (target, choices, mut plan, mmproj_file, mmproj_cpu) = loop {
+        let source = match source.take() {
+            Some(source) => source,
+            None => choose_model(&session, base.as_ref())?,
+        };
+        // Interactively, a model that cannot be read or does not fit sends
+        // the user back to the menu; otherwise it ends the run.
+        let interactive = session.interactive;
+        let back_to_menu = move |err: anyhow::Error| -> Result<()> {
+            if !interactive {
+                return Err(err);
+            }
+            println!("{err:#}\nChoose another model.");
+            Ok(())
+        };
+        let target = match load_target(&session.client, &source, knobs.quant.as_deref()) {
+            Ok(target) => target,
+            Err(err) => {
+                back_to_menu(err)?;
+                continue;
+            }
+        };
+        let choices = choose_knobs(&session, &knobs, &target)?;
+        if base.is_none() {
+            base = Some(measure_machine(&mut session, &build)?);
+        }
+        let base = base.as_ref().expect("measured above");
+
+        println!("\nStep 3: plan");
+        let plan = match solve(
+            &session.hw,
+            &target,
+            &choices.prefs,
+            base,
+            choices.context_goal,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                back_to_menu(err)?;
+                continue;
+            }
+        };
+        let mut mmproj_file = None;
+        let mut mmproj_cpu = false;
+        if choices.workload == Workload::Vision {
+            let picked = target
+                .hub
+                .as_ref()
+                .and_then(|(_, g)| hf::pick_mmproj(&g.mmproj))
+                .cloned();
+            match picked {
+                Some(file) => {
+                    mmproj_cpu =
+                        mmproj_on_cpu(&session.hw, &target, &choices.prefs, base, &plan, file.size);
+                    mmproj_file = Some(file);
+                }
+                None => {
+                    println!("Note: this model has no vision projector; Vision mode adds nothing.")
+                }
+            }
+        }
+        print_plan(&plan, &target);
+        if solver::far_below_floor(&plan, choices.prefs.speed_floor_tps)
+            && !keep_slow_model(&session, &plan)?
+        {
+            continue;
+        }
+        break (target, choices, plan, mmproj_file, mmproj_cpu);
     };
-    let target = load_target(&session.client, &source, knobs.quant.as_deref())?;
-    let choices = choose_knobs(&session, &knobs, &target)?;
+    let base = base.expect("measured before planning");
 
     // From here on nothing waits for the user, so keep the machine from
     // idling into sleep until `tune` returns (the guard is dropped then).
     // A leading `_` keeps the value alive; a bare `_` would drop it at once.
     let _awake = llama_tuner::awake::KeepAwake::new();
-    println!("\nStep 1: llama.cpp");
-    session.bootstrap(&build)?;
-    println!("\nStep 2: benchmark");
-    let base = session.benchmark(false, true)?;
 
-    println!("\nStep 3: plan");
-    let mut plan = solve(
-        &session.hw,
-        &target,
-        &choices.prefs,
-        &base,
-        choices.context_goal,
-    )?;
-    let mut mmproj_file = None;
-    let mut mmproj_cpu = false;
-    if choices.workload == Workload::Vision {
-        let picked = target
-            .hub
-            .as_ref()
-            .and_then(|(_, g)| hf::pick_mmproj(&g.mmproj))
-            .cloned();
-        match picked {
-            Some(file) => {
-                mmproj_cpu = mmproj_on_cpu(
-                    &session.hw,
-                    &target,
-                    &choices.prefs,
-                    &base,
-                    &plan,
-                    file.size,
-                );
-                mmproj_file = Some(file);
-            }
-            None => println!("Note: this model has no vision projector; Vision mode adds nothing."),
-        }
-    }
-    print_plan(&plan, &target);
-
-    // Step 4: download what is missing.
+    // Download what is missing.
     let model_path = match (&target.hub, &target.local) {
         (_, Some(path)) => path.clone(),
         (Some((repo, _)), None) => {
@@ -1474,9 +1525,10 @@ fn tune(
         _ => None,
     };
 
-    // Step 5: check the plan with llama.cpp itself.
+    // Check the plan with llama.cpp itself.
     println!("\nStep 4: check");
     let install = session.install()?.clone();
+    let meta = &target.candidate.metadata;
     let shorter = |plan: &LaunchPlan| {
         at_shorter_context(
             &session.hw,
@@ -1506,25 +1558,18 @@ fn tune(
         println!(
             "  Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes."
         );
-        // A block, so the template's borrow of `plan` ends before `plan`
-        // is replaced with the measured one.
-        let outcome = {
-            let template = parts.spec(&plan);
+        let outcome = load_with_recovery(&mut plan, &fit_exe, &model_path, meta, |plan| {
+            let template = parts.spec(plan);
             let setup = trial::Setup {
                 template: &template,
                 fit_exe: &fit_exe,
                 model: &model_path,
                 log_dir: &log_dir,
                 load_timeout: timeout,
+                floor_tps: choices.prefs.speed_floor_tps,
             };
-            trial::run(
-                &setup,
-                &plan,
-                &session.hw,
-                &target.candidate.metadata,
-                &mut print_trial,
-            )
-        };
+            trial::run(&setup, plan, &session.hw, meta, &mut print_trial)
+        });
         match outcome {
             Ok(report) => {
                 for note in &report.summary {
@@ -1544,26 +1589,36 @@ fn tune(
             Err(err) if !fitted => {
                 println!("  {err:#}");
                 println!("  Asking llama.cpp's fitter for a placement instead…");
-                let fit = validate::fit_placement(&fit_exe, &plan, &model_path)?;
+                let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
                 validate::adopt(&mut plan, fit);
-                live = Some(validate::live_check(
-                    &parts.spec(&plan),
-                    &log_dir.join("live-check.log"),
-                    timeout,
+                let log = log_dir.join("live-check.log");
+                live = Some(load_with_recovery(
+                    &mut plan,
+                    &fit_exe,
+                    &model_path,
+                    meta,
+                    |plan| validate::live_check(&parts.spec(plan), &log, timeout),
                 )?);
             }
             Err(err) => return Err(err),
         }
     } else if runs.live_check {
         let log = log_dir.join("live-check.log");
-        match validate::live_check(&parts.spec(&plan), &log, timeout) {
+        let check = |plan: &LaunchPlan| validate::live_check(&parts.spec(plan), &log, timeout);
+        match load_with_recovery(&mut plan, &fit_exe, &model_path, meta, check) {
             Ok(result) => live = Some(result),
             Err(err) if !fitted => {
                 println!("The planned placement did not run: {err:#}");
                 println!("Asking llama.cpp's fitter for a placement instead…");
-                let fit = validate::fit_placement(&fit_exe, &plan, &model_path)?;
+                let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
                 validate::adopt(&mut plan, fit);
-                live = Some(validate::live_check(&parts.spec(&plan), &log, timeout)?);
+                live = Some(load_with_recovery(
+                    &mut plan,
+                    &fit_exe,
+                    &model_path,
+                    meta,
+                    check,
+                )?);
             }
             Err(err) => return Err(err),
         }
@@ -1621,6 +1676,113 @@ struct Runs {
 }
 
 /// One line per trial, as it finishes.
+/// Steps 1 and 2: llama.cpp and the benchmark, with the machine kept awake.
+fn measure_machine(session: &mut Session, build: &BuildArgs) -> Result<BaseFlags> {
+    let _awake = llama_tuner::awake::KeepAwake::new();
+    println!("\nStep 1: llama.cpp");
+    session.bootstrap(build)?;
+    println!("\nStep 2: benchmark");
+    session.benchmark(false, true)
+}
+
+/// Whether to go on with a plan predicted far below the workload's speed
+/// floor, whose note (printed with the plan) says what would reach it.
+fn keep_slow_model(session: &Session, plan: &LaunchPlan) -> Result<bool> {
+    if session.assume_yes {
+        println!("Continuing with {} because of --yes.", plan.quant);
+        return Ok(true);
+    }
+    if !session.interactive {
+        bail!(
+            "{} is predicted to run under half the speed this workload aims for here (see the note above); choose a smaller model or a lighter quant, or pass --yes to tune it anyway",
+            plan.quant
+        );
+    }
+    let go_on = format!("Continue with {} anyway", plan.quant);
+    select(
+        "This model would be far too slow here (see the note above). What now?",
+        &[("Choose another model", false), (go_on.as_str(), true)],
+        0,
+    )
+}
+
+/// Runs `attempt` (a trial run or a live check) with `plan`, and if the
+/// server fails to load, changes the plan the way its log points to and
+/// tries again ([`recover`]), until it loads or nothing is left to change.
+fn load_with_recovery<T>(
+    plan: &mut LaunchPlan,
+    fit_exe: &Path,
+    model: &Path,
+    meta: &ModelMetadata,
+    mut attempt: impl FnMut(&LaunchPlan) -> Result<T>,
+) -> Result<T> {
+    let mut refits = 0;
+    loop {
+        let err = match attempt(plan) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        // `downcast_ref` looks inside the `anyhow::Error` for the typed error
+        // `TestServer::start` returns when the server exits while loading.
+        let Some(load) = err.downcast_ref::<validate::LoadError>() else {
+            return Err(err);
+        };
+        match recover(plan, &load.failure, fit_exe, model, meta, &mut refits)? {
+            Some(change) => println!("  {change}"),
+            None => return Err(err),
+        }
+    }
+}
+
+/// How many times a failed load asks llama.cpp's fitter for a new placement.
+const MAX_REFITS: usize = 2;
+
+/// Changes `plan` after a failed load, and says how; `None` if nothing
+/// would help. Degrades in order of what it costs:
+/// 1. A GPU ran out of memory: llama.cpp needed more there than its own
+///    estimate. Ask the fitter for a placement that leaves that much more
+///    free there (some weights move to the other devices).
+/// 2. The MTP draft context still does not fit: turn drafting off. The main
+///    context was created before it, so the model itself loads.
+fn recover(
+    plan: &mut LaunchPlan,
+    failure: &validate::LoadFailure,
+    fit_exe: &Path,
+    model: &Path,
+    meta: &ModelMetadata,
+    refits: &mut usize,
+) -> Result<Option<String>> {
+    if let Some((device, bytes)) = &failure.out_of_memory
+        && *refits < MAX_REFITS
+        && let Some(i) = plan
+            .memory
+            .devices
+            .iter()
+            .position(|d| d.backend_device.as_deref() == Some(device.as_str()))
+        && let Some(margin) = plan.fit_target_mib.get_mut(i)
+    {
+        *refits += 1;
+        *margin += bytes.div_ceil(MIB);
+        let name = plan.memory.devices[i].name.clone();
+        let fit = validate::fit_placement(fit_exe, plan, model, meta)?;
+        validate::adopt(plan, fit);
+        return Ok(Some(format!(
+            "{device} ({name}) ran out of memory: llama.cpp needed {} MiB more there than it estimated. Trying llama.cpp's placement with that much more kept free there…",
+            bytes.div_ceil(MIB)
+        )));
+    }
+    if failure.draft_context && plan.mtp {
+        plan.mtp = false;
+        plan.notes.push(
+            "MTP drafting is off: its draft context did not fit in memory beside the model.".into(),
+        );
+        return Ok(Some(
+            "The MTP draft context does not fit beside the model, so drafting is off; trying again without it…".into(),
+        ));
+    }
+    Ok(None)
+}
+
 fn print_trial(t: &trial::Trial) {
     let what = match &t.outcome {
         trial::Outcome::Measured(m) => format!(
@@ -1721,7 +1883,7 @@ fn check_plan(
         }
     }
     println!("  Asking llama.cpp's fitter for a placement instead…");
-    let fit = validate::fit_placement(&exe, plan, model)?;
+    let fit = validate::fit_placement(&exe, plan, model, &target.candidate.metadata)?;
     validate::adopt(plan, fit);
     Ok(true)
 }
@@ -1734,7 +1896,7 @@ fn fits_estimate(
     target: &Target,
     install: &github::Install,
 ) -> Result<bool> {
-    let uses = match validate::fit_print(exe, plan, model) {
+    let uses = match validate::fit_print(exe, plan, model, &target.candidate.metadata) {
         Ok(uses) => uses,
         Err(err) => {
             if format!("{err:#}").contains("unknown model architecture") {
@@ -1749,8 +1911,13 @@ fn fits_estimate(
     };
     let over = validate::overruns(&uses, plan);
     for u in &uses {
+        let draft = if u.draft_mib > 0 {
+            format!(", MTP draft context about {} MiB", u.draft_mib)
+        } else {
+            String::new()
+        };
         println!(
-            "  llama.cpp estimate {:<6} {} (weights {} MiB, cache {} MiB, compute {} MiB)",
+            "  llama.cpp estimate {:<6} {} (weights {} MiB, cache {} MiB, compute {} MiB{draft})",
             u.device,
             fmt_gib(u.total_bytes()),
             u.model_mib,

@@ -22,8 +22,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::emitter::{self, HOST, LaunchSpec};
+use crate::gguf::ModelMetadata;
 use crate::hardware::MIB;
-use crate::solver::{LaunchPlan, SERVER_SLOTS};
+use crate::solver::{self, LaunchPlan, SERVER_SLOTS};
 
 /// llama.cpp's estimate for one device, in MiB.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +34,14 @@ pub struct DeviceUse {
     pub model_mib: u64,
     pub context_mib: u64,
     pub compute_mib: u64,
+    /// The MTP draft context, which llama-fit-params leaves out; see
+    /// [`add_draft_context`].
+    pub draft_mib: u64,
 }
 
 impl DeviceUse {
     pub fn total_bytes(&self) -> u64 {
-        (self.model_mib + self.context_mib + self.compute_mib) * MIB
+        (self.model_mib + self.context_mib + self.compute_mib + self.draft_mib) * MIB
     }
 }
 
@@ -55,6 +59,7 @@ pub fn parse_fit_print(text: &str) -> Vec<DeviceUse> {
                 model_mib: model.parse().ok()?,
                 context_mib: context.parse().ok()?,
                 compute_mib: compute.parse().ok()?,
+                draft_mib: 0,
             })
         })
         .collect()
@@ -129,8 +134,46 @@ fn run_fit_params(exe: &Path, args: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// llama.cpp's memory estimate for the plan exactly as the launcher pins it.
-pub fn fit_print(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<Vec<DeviceUse>> {
+/// Adds the MTP draft context to llama.cpp's estimate. With
+/// `--spec-type draft-mtp` the server creates a second context on the same
+/// model (common/speculative.cpp), and fits it together with the main one
+/// when it places the model itself (`common_fit_extra_model`), but
+/// llama-fit-params passes no extra model to the fitter and `--fit-print`
+/// takes none (tools/fit-params/fit-params.cpp, b12977), so its figures
+/// leave the draft context out. A Qwen4 plan that fit that estimate then
+/// failed to load: the draft context's compute buffer needed 1879 MiB on a
+/// GPU with about 2 GiB to spare.
+///
+/// The draft context has the context length and micro-batch of the main
+/// one and runs one block of the same kind plus the output layer, so its
+/// compute buffer is about the size of the main context's on the same
+/// device (1879 MiB against llama.cpp's 1673 MiB there): the buffer is
+/// sized by its largest step and the inputs that persist through the graph,
+/// such as the attention mask, which grows with the context. Its cache is
+/// one attention layer per MTP block. It sits on the device holding the MTP
+/// block, the last GPU with weights (or system RAM with no GPU).
+pub fn add_draft_context(uses: &mut [DeviceUse], plan: &LaunchPlan, meta: &ModelMetadata) {
+    if !plan.mtp {
+        return;
+    }
+    let gpu = uses
+        .iter()
+        .rposition(|u| u.device != "Host" && u.model_mib > 0);
+    let host = uses.iter().position(|u| u.device == "Host");
+    if let Some(i) = gpu.or(host) {
+        let cache = solver::mtp_cache_bytes(meta, plan.context_tokens, plan.kv_cache_type);
+        uses[i].draft_mib = cache.div_ceil(MIB) + uses[i].compute_mib;
+    }
+}
+
+/// llama.cpp's memory estimate for the plan exactly as the launcher pins
+/// it, plus the MTP draft context ([`add_draft_context`]).
+pub fn fit_print(
+    exe: &Path,
+    plan: &LaunchPlan,
+    model: &Path,
+    meta: &ModelMetadata,
+) -> Result<Vec<DeviceUse>> {
     // llama-fit-params does not accept `--kv-unified` (common/arg.cpp lists
     // it for the server, not this tool), so it sizes one cache per slot. The
     // total is the same for full attention and slightly larger for sliding
@@ -142,10 +185,11 @@ pub fn fit_print(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<Vec<Devi
         "--fit-print".to_owned(),
         "on".to_owned(),
     ]);
-    let uses = parse_fit_print(&run_fit_params(exe, &args)?);
+    let mut uses = parse_fit_print(&run_fit_params(exe, &args)?);
     if uses.is_empty() {
         bail!("llama-fit-params printed no memory estimate");
     }
+    add_draft_context(&mut uses, plan, meta);
     Ok(uses)
 }
 
@@ -153,6 +197,9 @@ pub fn fit_print(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<Vec<Devi
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overrun {
     pub device: String,
+    /// Position in `plan.memory.devices` (and `plan.fit_target_mib`);
+    /// `None` for system RAM.
+    pub gpu: Option<usize>,
     pub needed_bytes: u64,
     pub usable_bytes: u64,
 }
@@ -164,10 +211,11 @@ pub fn overruns(uses: &[DeviceUse], plan: &LaunchPlan) -> Vec<Overrun> {
     let mut out = Vec::new();
     let (gpus, host): (Vec<&DeviceUse>, Vec<&DeviceUse>) =
         uses.iter().partition(|u| u.device != "Host");
-    for (used, planned) in gpus.iter().zip(&plan.memory.devices) {
+    for (i, (used, planned)) in gpus.iter().zip(&plan.memory.devices).enumerate() {
         if used.total_bytes() > planned.usable_bytes {
             out.push(Overrun {
                 device: format!("{} ({})", used.device, planned.name),
+                gpu: Some(i),
                 needed_bytes: used.total_bytes(),
                 usable_bytes: planned.usable_bytes,
             });
@@ -186,6 +234,7 @@ pub fn overruns(uses: &[DeviceUse], plan: &LaunchPlan) -> Vec<Overrun> {
         if needed > plan.memory.host_usable_bytes {
             out.push(Overrun {
                 device: "system RAM".to_owned(),
+                gpu: None,
                 needed_bytes: needed,
                 usable_bytes: plan.memory.host_usable_bytes,
             });
@@ -195,8 +244,50 @@ pub fn overruns(uses: &[DeviceUse], plan: &LaunchPlan) -> Vec<Overrun> {
 }
 
 /// llama.cpp's own placement for the plan's context and cache settings,
-/// keeping the solver's per-GPU margins free.
-pub fn fit_placement(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<FitArgs> {
+/// keeping the solver's per-GPU margins free, and checked against the same
+/// estimate as the plan ([`fit_print`]). The fitter cannot see the MTP draft
+/// context (see [`add_draft_context`]), so where its placement leaves a GPU
+/// over budget, that GPU's margin grows by the overrun and the fitter runs
+/// again, up to [`REFITS`] times. The last placement is returned either way;
+/// the server's own load is the final check.
+pub fn fit_placement(
+    exe: &Path,
+    plan: &LaunchPlan,
+    model: &Path,
+    meta: &ModelMetadata,
+) -> Result<FitArgs> {
+    let mut margins = plan.fit_target_mib.clone();
+    let mut fit = fitter(exe, plan, model, &margins)?;
+    for _ in 0..REFITS {
+        let mut placed = plan.clone();
+        apply(&mut placed, &fit);
+        let over = overruns(&fit_print(exe, &placed, model, meta)?, &placed);
+        let mut grew = false;
+        for o in &over {
+            if let Some(margin) = o.gpu.and_then(|i| margins.get_mut(i)) {
+                *margin += (o.needed_bytes - o.usable_bytes).div_ceil(MIB);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+        // A fitter that cannot keep the larger margins free fails; the
+        // placement before it stands.
+        match fitter(exe, plan, model, &margins) {
+            Ok(next) => fit = next,
+            Err(_) => break,
+        }
+    }
+    Ok(fit)
+}
+
+/// How many times [`fit_placement`] asks the fitter again with larger margins.
+const REFITS: usize = 2;
+
+/// One run of llama.cpp's fitter for the plan's context and cache settings,
+/// keeping `margins_mib` free on each GPU.
+fn fitter(exe: &Path, plan: &LaunchPlan, model: &Path, margins_mib: &[u64]) -> Result<FitArgs> {
     let mut args = vec![
         "-m".to_owned(),
         model.to_string_lossy().into_owned(),
@@ -214,10 +305,10 @@ pub fn fit_placement(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<FitA
     if let Some(ubatch) = plan.ubatch {
         args.extend(["-ub".to_owned(), ubatch.to_string()]);
     }
-    if !plan.fit_target_mib.is_empty() {
+    if !margins_mib.is_empty() {
         args.push("--fit-target".to_owned());
         args.push(
-            plan.fit_target_mib
+            margins_mib
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
@@ -227,6 +318,16 @@ pub fn fit_placement(exe: &Path, plan: &LaunchPlan, model: &Path) -> Result<FitA
     let stdout = run_fit_params(exe, &args)?;
     parse_fit_args(&stdout)
         .with_context(|| format!("unexpected llama-fit-params output: {stdout:?}"))
+}
+
+/// Puts the fitter's placement into `plan`, without a note.
+fn apply(plan: &mut LaunchPlan, fit: &FitArgs) {
+    plan.gpu_layers = fit.gpu_layers;
+    // The prediction was for the solver's placement, not this one.
+    plan.predicted_tps = None;
+    plan.tensor_split = fit.tensor_split.clone();
+    plan.tensor_overrides = fit.tensor_overrides.clone();
+    plan.context_tokens = fit.context_tokens.max(1).min(plan.context_tokens);
 }
 
 /// Replaces the plan's placement with llama.cpp's.
@@ -239,12 +340,7 @@ pub fn adopt(plan: &mut LaunchPlan, fit: FitArgs) {
             .map(|ts| format!(" -ts {}", ts.iter().map(u32::to_string).collect::<Vec<_>>().join(",")))
             .unwrap_or_default()
     ));
-    plan.gpu_layers = fit.gpu_layers;
-    // The prediction was for the solver's placement, not this one.
-    plan.predicted_tps = None;
-    plan.tensor_split = fit.tensor_split;
-    plan.tensor_overrides = fit.tensor_overrides;
-    plan.context_tokens = fit.context_tokens.max(1).min(plan.context_tokens);
+    apply(plan, &fit);
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +398,60 @@ fn log_tail(path: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// What a server's log says about why the model did not load.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadFailure {
+    /// llama.cpp's name of a device that ran out of memory (`CUDA1`,
+    /// `Vulkan0`, `MTL0`, ...) and the bytes it could not allocate.
+    pub out_of_memory: Option<(String, u64)>,
+    /// The MTP draft context could not be created.
+    pub draft_context: bool,
+}
+
+/// Reads a server log for the causes [`LoadFailure`] names. ggml's graph
+/// allocator reports any backend's failure as `failed to allocate <device>
+/// buffer of size <bytes>` (ggml-alloc.c); CUDA also reports `allocating
+/// <MiB> MiB on device <n>: cudaMalloc failed`, which covers allocations
+/// outside the graph allocator, such as the cache.
+pub fn diagnose(log: &str) -> LoadFailure {
+    let mut failure = LoadFailure::default();
+    let mut from_cuda = None;
+    for line in log.lines() {
+        if line.contains("failed to create MTP context") {
+            failure.draft_context = true;
+        }
+        if let Some(rest) = line.split("failed to allocate ").nth(1)
+            && let Some((device, size)) = rest.split_once(" buffer of size ")
+            && let Ok(bytes) = size.trim().parse::<u64>()
+        {
+            failure.out_of_memory = Some((device.trim().to_owned(), bytes));
+        }
+        if let Some(rest) = line.split("allocating ").nth(1)
+            && rest.contains("cudaMalloc failed")
+            && let Some((mib, after)) = rest.split_once(" MiB on device ")
+            && let Some((index, _)) = after.split_once(':')
+            && let (Ok(mib), Ok(index)) = (mib.trim().parse::<f64>(), index.trim().parse::<u32>())
+        {
+            from_cuda = Some((format!("CUDA{index}"), (mib * MIB as f64).ceil() as u64));
+        }
+    }
+    // The graph allocator's line gives exact bytes; CUDA's covers the rest.
+    if failure.out_of_memory.is_none() {
+        failure.out_of_memory = from_cuda;
+    }
+    failure
+}
+
+/// The server exited before the model finished loading.
+#[derive(Debug, thiserror::Error)]
+#[error("llama-server exited ({status}) while loading the model:\n{tail}")]
+pub struct LoadError {
+    pub status: String,
+    /// The end of the server's log.
+    pub tail: String,
+    pub failure: LoadFailure,
+}
+
 /// A `llama-server` started for a check or a trial: the launcher's command
 /// line on a free loopback port, with the model loaded. Dropping it stops
 /// the server.
@@ -357,10 +507,13 @@ impl TestServer {
 
         loop {
             if let Some(status) = guard.0.try_wait()? {
-                bail!(
-                    "llama-server exited ({status}) while loading the model:\n{}",
-                    log_tail(log, 25)
-                );
+                let text = std::fs::read_to_string(log).unwrap_or_default();
+                return Err(LoadError {
+                    status: status.to_string(),
+                    tail: log_tail(log, 25),
+                    failure: diagnose(&text),
+                }
+                .into());
             }
             if started.elapsed() > load_timeout {
                 bail!(
@@ -512,12 +665,14 @@ mod tests {
             devices: vec![
                 DeviceEstimate {
                     name: "RTX 3090 Ti".into(),
+                    backend_device: Some("CUDA0".into()),
                     layers: 40,
                     planned_bytes: 21 * GIB,
                     usable_bytes: 22 * GIB,
                 },
                 DeviceEstimate {
                     name: "RTX 5060 Ti".into(),
+                    backend_device: Some("CUDA1".into()),
                     layers: 2,
                     planned_bytes: 2 * GIB,
                     usable_bytes: 7 * GIB,
@@ -535,5 +690,70 @@ mod tests {
         let over = overruns(&uses, &plan);
         assert_eq!(over.len(), 1, "{over:?}");
         assert!(over[0].device.starts_with("CUDA0"));
+        assert_eq!(over[0].gpu, Some(0));
+    }
+
+    #[test]
+    fn reads_why_a_model_did_not_load() {
+        // A Qwen4 server on two GPUs (b12977, CUDA), as it logged.
+        let log = "\
+0.10.927.303 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1879.35 MiB on device 1: cudaMalloc failed: out of memory
+0.10.927.315 E ggml_gallocr_reserve_n_impl: failed to allocate CUDA1 buffer of size 1970638208
+0.10.927.325 E graph_reserve: failed to allocate compute buffers
+0.10.933.756 E llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers
+0.10.933.762 E common_speculative_init_result: failed to create MTP context
+";
+        let f = diagnose(log);
+        assert_eq!(f.out_of_memory, Some(("CUDA1".to_owned(), 1_970_638_208)));
+        assert!(f.draft_context);
+        // CUDA's own line alone, for an allocation outside the graph allocator.
+        let f = diagnose("allocating 512.00 MiB on device 0: cudaMalloc failed: out of memory");
+        assert_eq!(f.out_of_memory, Some(("CUDA0".to_owned(), 512 * MIB)));
+        assert!(!f.draft_context);
+        assert_eq!(
+            diagnose("srv  server_run_i: model loaded"),
+            LoadFailure::default()
+        );
+    }
+
+    fn qwen4() -> ModelMetadata {
+        serde_json::from_str::<serde_json::Value>(include_str!(
+            "../testdata/models/qwen4-35b-a3b.json"
+        ))
+        .ok()
+        .and_then(|v| serde_json::from_value(v["candidate"]["metadata"].clone()).ok())
+        .expect("fixture metadata")
+    }
+
+    #[test]
+    fn the_draft_context_counts_where_the_mtp_block_is() {
+        let meta = qwen4();
+        let mut plan = crate::emitter::tests_support::plan();
+        plan.mtp = true;
+        plan.context_tokens = 524_288;
+        plan.kv_cache_type = crate::solver::KvCacheType::Q8_0;
+        // llama.cpp's estimate for the Qwen4 plan that failed to load.
+        let estimate = "CUDA0 16889 4957 1679\nCUDA1 6608 2100 1673\nHost 15164 0 155\n";
+        let mut uses = parse_fit_print(estimate);
+        add_draft_context(&mut uses, &plan, &meta);
+        let cache = solver::mtp_cache_bytes(&meta, 524_288, plan.kv_cache_type);
+        assert!(cache > 0);
+        // The MTP block sits with the output layer, on the last GPU with weights.
+        assert_eq!(uses[0].draft_mib, 0);
+        assert_eq!(uses[1].draft_mib, cache.div_ceil(MIB) + 1673);
+        assert_eq!(uses[2].draft_mib, 0);
+        assert_eq!(
+            uses[1].total_bytes(),
+            (6608 + 2100 + 1673 + uses[1].draft_mib) * MIB
+        );
+        // Everything in RAM: the draft context is there too.
+        let mut cpu = parse_fit_print("Host 15164 2100 400\n");
+        add_draft_context(&mut cpu, &plan, &meta);
+        assert_eq!(cpu[0].draft_mib, cache.div_ceil(MIB) + 400);
+        // No drafting, nothing added.
+        plan.mtp = false;
+        let mut off = parse_fit_print(estimate);
+        add_draft_context(&mut off, &plan, &meta);
+        assert!(off.iter().all(|u| u.draft_mib == 0));
     }
 }

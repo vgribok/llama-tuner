@@ -4,7 +4,7 @@ llama-tuner sets up [llama.cpp](https://github.com/ggml-org/llama.cpp) for the m
 
 You don't need to know what Q4_K_M, `-ngl` or `--tensor-split` mean. Every decision is printed with the reason for it, and every choice can be overridden.
 
-> **Status: alpha.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 (NVIDIA, AMD and Intel GPUs) and Windows ARM64 builds compile and pass their checks, but have not yet been run on real Windows hardware. Prebuilt binaries come with each GitHub release; until the first one, build from source. Commands, options and output may still change.
+> **Status: alpha.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 build has run end to end on a desktop with two NVIDIA GPUs; AMD and Intel GPUs are untested. Testing of the Windows ARM64 build on a Snapdragon laptop is under way. Prebuilt binaries come with each GitHub release; until the first one, build from source. Commands, options and output may still change.
 
 ## What you need
 
@@ -78,13 +78,13 @@ Run `llama-tuner` again whenever you change model, context or hardware; it rewri
 | Step | What it does | Time |
 |---|---|---|
 | Hardware | Reads CPU cores, RAM and each GPU's memory, including what your desktop already uses. | instant |
-| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. | seconds |
+| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. When you choose the model from the menu, steps 1 and 2 come first, so the menu can show which models fit this machine and about how fast each would run, and start on one that runs well here. | seconds |
 | 1. llama.cpp | Downloads the official release for your hardware into `~/.llama-tuner/bin/<build>/` and checks its SHA-256. | once per llama.cpp build |
 | 2. Benchmark | Downloads a 1.5 GB probe model (IBM Granite 3.3 2B) and tries thread counts, flash attention and cache types. It then measures how fast each GPU and the CPU read memory over sustained generation, which decides generation speed. | about 4 minutes, once per llama.cpp build and machine |
-| 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. | instant |
+| 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. If even the best case is under half the speed the workload aims for (15 tok/s for chat, 30 for coding), it says so before anything is downloaded, says what size of model would reach it, and offers to choose another model. | instant |
 | Download | Downloads the chosen quantization into the shared Hugging Face cache and checks its SHA-256. | depends on size and connection |
 | 4. Check | Asks llama.cpp for its own memory estimate of the plan, without loading the model. | seconds |
-| 5. Measure | Starts `llama-server` on 127.0.0.1 with the real model several times, each with one setting changed: cache format, prompt batch size, CPU threads (when part of the model runs on the CPU), how many tokens MTP drafts, and llama.cpp's own placement (when part of the model is in system RAM). Each run reads a code prompt of a few thousand tokens and generates a few hundred. The planned settings run again between every two candidates. Settings that measure faster than the plan are kept. | 5 to 15 minutes |
+| 5. Measure | Starts `llama-server` on 127.0.0.1 with the real model several times, each with one setting changed: cache format, prompt batch size, CPU threads (when part of the model runs on the CPU), how many tokens MTP drafts, and llama.cpp's own placement (when part of the model is in system RAM). Each run reads a code prompt sized for about 2.5 seconds and generates for about 5 (a few thousand and a few hundred tokens on a fast machine). The planned settings run again between every two candidates. Settings that measure faster than the plan are kept. If the planned settings run under half the workload's speed, no other settings are tried, because none of them changes speed that much. | 5 to 15 minutes; about 2 on a machine too slow to tune |
 | Launcher | Writes `start-llama-server.sh` or `.ps1` and prints settings for coding assistants. | instant |
 
 The plan picks the quantization, because measuring that would mean downloading every file. Everything that can be tried on the downloaded file is measured instead.
@@ -92,7 +92,8 @@ The plan picks the quantization, because measuring that would mean downloading e
 - **Noise and drift:** a machine's speed drifts as it runs, often downward as power or heat limits set in, and other work (a build, indexing, another model) slows it for a while. So each run answers three requests and keeps the best prefill and the best generation of the three, because other work only ever slows a request down. The planned settings run before and after every candidate, and a comparison counts only if those two runs agree. A setting is kept only if it beats them twice, each time by 6% plus however far the two runs differ. Candidates whose comparisons didn't count get another try a few minutes later. If one still can't be judged, the output says so, and running `tune` again on an idle machine will measure it.
 - **Sleep:** on mains power, `tune` keeps the computer from going to sleep while it works (the display may still turn off). On battery it sleeps as usual. Left idle, the development Mac dropped into a low-power state at a tenth of its speed and once slept through a run. A run the computer slept through anyway, for example because a laptop lid was closed, is discarded.
 - **Memory:** every setting is checked against llama.cpp's memory estimate before it runs.
-- **Fallbacks:** if llama.cpp's estimate shows the plan won't fit, llama-tuner first shortens a context it chose itself, then switches to the placement llama.cpp's own fitter finds.
+- **Fallbacks:** if llama.cpp's estimate shows the plan won't fit, llama-tuner first shortens a context it chose itself, then switches to the placement llama.cpp's own fitter finds. The estimate includes the separate context that MTP drafting needs, which llama.cpp's estimating tool leaves out. If the server still runs out of memory while loading, llama-tuner reads how much the GPU was short, asks the fitter to leave that much more free there, and tries again; if the drafting context still doesn't fit, it turns drafting off rather than stop.
+- **Windows on ARM:** use the `windows-arm64` download. The x64 one also runs there, under Windows' emulation; it notices and still installs the native ARM64 llama.cpp. Under emulation, the x64 llama.cpp read a 12B model's prompts barely faster than it generated (6 against 4.4 tokens a second), where prefill normally runs several times faster than generation.
 - **Skipping:** `--skip-trials` keeps the planned settings and runs the server once, to check that it loads. `--skip-live-check` doesn't start the server at all.
 
 ## Example

@@ -36,7 +36,7 @@ use anyhow::Result;
 use crate::emitter::LaunchSpec;
 use crate::gguf::ModelMetadata;
 use crate::hardware::{Arch, Backend, HardwareProfile, Os};
-use crate::solver::{KvCacheType, LaunchPlan};
+use crate::solver::{self, FAR_BELOW_FLOOR, KvCacheType, LaunchPlan};
 use crate::validate::{self, TestServer, Timed};
 
 /// A change must beat the baseline by at least this much, even when the
@@ -56,6 +56,20 @@ const PAUSE: Duration = Duration::from_secs(10);
 /// a full set of trials takes minutes.
 const PREFILL_SECONDS: f64 = 2.5;
 const GENERATE_SECONDS: f64 = 5.0;
+
+/// The most a request may take, as a multiple of the seconds it aims for,
+/// when the minimum sizes below would make it longer. Without this limit a
+/// machine reading 6 prompt tokens a second spent 6 minutes on each
+/// 2048-token prompt and an hour on three server runs.
+const MAX_STRETCH: f64 = 4.0;
+
+/// A prompt and a generation long enough to look like the workload (an
+/// agent's prompt runs to thousands of tokens) and to measure on a fast
+/// machine whose quick look happened to catch it busy.
+const MIN_PROMPT_TOKENS: f64 = 2048.0;
+const MAX_PROMPT_TOKENS: f64 = 8192.0;
+const MIN_GENERATED_TOKENS: f64 = 128.0;
+const MAX_GENERATED_TOKENS: f64 = 512.0;
 
 /// Measured requests per server run. Each measure (prefill and generation
 /// speed) takes its best of them: other work on the machine only ever slows
@@ -352,6 +366,9 @@ struct Selection {
     unsettled: Vec<String>,
     /// Settings that won one steady comparison but not a second.
     unconfirmed: Vec<String>,
+    /// The plan ran so far below the workload's floor that no candidate
+    /// was tried.
+    too_slow: bool,
 }
 
 /// The most comparisons one candidate gets: one; a second to confirm a win
@@ -451,6 +468,9 @@ pub struct Setup<'a> {
     pub model: &'a Path,
     pub log_dir: &'a Path,
     pub load_timeout: Duration,
+    /// The workload's speed floor in tokens per second
+    /// ([`solver::CODING_SPEED_FLOOR_TPS`] or [`solver::CHAT_SPEED_FLOOR_TPS`]).
+    pub floor_tps: u32,
 }
 
 /// Synthetic source code: realistic for a coding agent's prompt, and
@@ -491,6 +511,66 @@ fn best_of(a: Timed, b: Timed) -> Timed {
     best
 }
 
+/// Prompt tokens and generated tokens for the workload request, from a
+/// quick look at this model's speeds: about [`PREFILL_SECONDS`] and
+/// [`GENERATE_SECONDS`] of work, at least the minimum sizes, unless those
+/// would take more than [`MAX_STRETCH`] times as long, and at most half
+/// the context.
+fn request_size(quick: &Timed, context_tokens: u32) -> (usize, u32) {
+    let size = |per_second: f64, seconds: f64, min: f64, max: f64| {
+        let floor = min.min(per_second * seconds * MAX_STRETCH);
+        (per_second * seconds).clamp(floor, max).max(1.0)
+    };
+    let tokens = size(
+        quick.prompt_per_second,
+        PREFILL_SECONDS,
+        MIN_PROMPT_TOKENS,
+        MAX_PROMPT_TOKENS,
+    )
+    .min(f64::from(context_tokens) / 2.0);
+    let n_predict = size(
+        quick.generated_per_second,
+        GENERATE_SECONDS,
+        MIN_GENERATED_TOKENS,
+        MAX_GENERATED_TOKENS,
+    );
+    (tokens as usize, n_predict as u32)
+}
+
+/// [`SAMPLES`] workload requests on `server`, after an untimed one that
+/// also absorbs one-time costs (GPU kernels compile on first use): the best
+/// prefill and the best generation of them.
+fn sample(server: &TestServer, prompt: &str, n_predict: u32) -> Result<Measured> {
+    server.complete(prompt, 16)?;
+    let mut timed = server.complete(prompt, n_predict)?;
+    for _ in 1..SAMPLES {
+        timed = best_of(timed, server.complete(prompt, n_predict)?);
+    }
+    Ok(Measured {
+        load_seconds: server.load_seconds,
+        timed,
+    })
+}
+
+/// Runs `work` and turns its result into an [`Outcome`], discarding it if
+/// the computer slept meanwhile.
+fn timed_outcome(work: impl FnOnce() -> Result<Measured>) -> Outcome {
+    let (wall, monotonic) = (SystemTime::now(), Instant::now());
+    let result = work();
+    let slept = wall
+        .elapsed()
+        .unwrap_or_default()
+        .saturating_sub(monotonic.elapsed());
+    match result {
+        Ok(_) if slept > SLEEP_GAP => Outcome::Interrupted(format!(
+            "the computer slept for about {} s during this run",
+            slept.as_secs()
+        )),
+        Ok(m) => Outcome::Measured(m),
+        Err(err) => Outcome::Failed(format!("{err:#}")),
+    }
+}
+
 impl Setup<'_> {
     /// Runs `plan` once: one server, [`SAMPLES`] workload requests.
     fn measure(&self, plan: &LaunchPlan, prompt: &str, n_predict: u32, n: usize) -> Outcome {
@@ -500,39 +580,18 @@ impl Setup<'_> {
             ..self.template.clone()
         };
         let log = self.log_dir.join(format!("trial-{n}.log"));
-        let (wall, monotonic) = (SystemTime::now(), Instant::now());
-        let result = TestServer::start(&spec, &log, self.load_timeout).and_then(|server| {
-            // The first request also compiles GPU kernels; it is not timed.
-            server.complete(&validate::short_prompt(), 16)?;
-            let mut timed = server.complete(prompt, n_predict)?;
-            for _ in 1..SAMPLES {
-                timed = best_of(timed, server.complete(prompt, n_predict)?);
-            }
-            let load_seconds = server.load_seconds;
+        timed_outcome(|| {
+            let server = TestServer::start(&spec, &log, self.load_timeout)?;
+            let measured = sample(&server, prompt, n_predict)?;
             server.stop();
-            Ok(Measured {
-                load_seconds,
-                timed,
-            })
-        });
-        let slept = wall
-            .elapsed()
-            .unwrap_or_default()
-            .saturating_sub(monotonic.elapsed());
-        match result {
-            Ok(_) if slept > SLEEP_GAP => Outcome::Interrupted(format!(
-                "the computer slept for about {} s during this run",
-                slept.as_secs()
-            )),
-            Ok(m) => Outcome::Measured(m),
-            Err(err) => Outcome::Failed(format!("{err:#}")),
-        }
+            Ok(measured)
+        })
     }
 
     /// Whether llama.cpp's own estimate keeps `plan` within its budgets.
-    fn fits(&self, plan: &LaunchPlan) -> Result<(), String> {
-        let uses =
-            validate::fit_print(self.fit_exe, plan, self.model).map_err(|e| format!("{e:#}"))?;
+    fn fits(&self, plan: &LaunchPlan, meta: &ModelMetadata) -> Result<(), String> {
+        let uses = validate::fit_print(self.fit_exe, plan, self.model, meta)
+            .map_err(|e| format!("{e:#}"))?;
         match validate::overruns(&uses, plan).first() {
             None => Ok(()),
             Some(o) => Err(format!(
@@ -554,8 +613,10 @@ pub fn run(
     meta: &ModelMetadata,
     progress: &mut dyn FnMut(&Trial),
 ) -> Result<Report> {
-    // Size the workload from a quick look at this model on this machine.
-    let (prompt, n_predict) = {
+    // Size the workload from a quick look at this model on this machine,
+    // then measure the plan's first run on the same server: one model load
+    // fewer, which on a slow disk or a large model is minutes.
+    let (prompt, n_predict, first) = {
         let spec = LaunchSpec {
             plan,
             ..setup.template.clone()
@@ -563,22 +624,19 @@ pub fn run(
         let log = setup.log_dir.join("trial-0.log");
         let server = TestServer::start(&spec, &log, setup.load_timeout)?;
         let quick = server.complete(&validate::short_prompt(), 32)?;
-        // The floors keep runs long enough to measure if the quick look
-        // happened to catch the machine busy with other work.
-        let tokens = (quick.prompt_per_second * PREFILL_SECONDS)
-            .clamp(2048.0, 8192.0)
-            .min(f64::from(plan.context_tokens) / 2.0) as usize;
-        let n_predict = (quick.generated_per_second * GENERATE_SECONDS).clamp(128.0, 512.0) as u32;
+        let (tokens, n_predict) = request_size(&quick, plan.context_tokens);
         let prompt = code_prompt(&server, tokens)?;
+        let first = timed_outcome(|| sample(&server, &prompt, n_predict));
         server.stop();
-        (prompt, n_predict)
+        (prompt, n_predict, first)
     };
+    let mut first = Some(first);
 
     let mut changes = variations(plan, hw, meta);
     if !plan.memory.devices.is_empty() && plan.memory.host_reads_per_token > 0 {
         // Part of the model runs from system RAM: also try where llama.cpp's
         // own fitter would put it.
-        if let Ok(fit) = validate::fit_placement(setup.fit_exe, plan, setup.model)
+        if let Ok(fit) = validate::fit_placement(setup.fit_exe, plan, setup.model, meta)
             && fit.context_tokens >= plan.context_tokens
             && (fit.gpu_layers, &fit.tensor_split, &fit.tensor_overrides)
                 != (plan.gpu_layers, &plan.tensor_split, &plan.tensor_overrides)
@@ -594,11 +652,16 @@ pub fn run(
     let started = Instant::now();
     let mut runs = 0;
     let mut measure = |p: &LaunchPlan| {
+        // `take` leaves `None` behind, so only the first call uses it.
+        if let Some(outcome) = first.take() {
+            return outcome;
+        }
         runs += 1;
         setup.measure(p, &prompt, n_predict, runs)
     };
-    let mut fits = |p: &LaunchPlan| setup.fits(p);
-    let chosen = select(plan, changes, &mut measure, &mut fits, progress)?;
+    let mut fits = |p: &LaunchPlan| setup.fits(p, meta);
+    let too_slow = FAR_BELOW_FLOOR * f64::from(setup.floor_tps);
+    let chosen = select(plan, changes, &mut measure, &mut fits, too_slow, progress)?;
     let minutes = started.elapsed().as_secs_f64() / 60.0;
 
     let mut summary = Vec::new();
@@ -626,6 +689,16 @@ pub fn run(
         t.prompt_per_second, t.generated_per_second, t.prompt_tokens
     ));
     summary.push(match &chosen.kept {
+        None if chosen.too_slow => format!(
+            "That is under half of the {} tok/s this workload aims for, so no other settings were tried: the ones the trials change (cache type, micro-batch, threads, MTP drafting) move speed by tens of percent, not the {:.1}× it needs. The launcher uses the planned settings. {}",
+            setup.floor_tps,
+            f64::from(setup.floor_tps) / t.generated_per_second,
+            solver::reach_floor_note(
+                chosen.plan.memory.reads_per_token,
+                t.generated_per_second,
+                setup.floor_tps
+            )
+        ),
         None => format!(
             "No setting tried was clearly faster than the planned settings, so they stay. A setting is kept only if it beats the planned runs either side of it twice, each time by more than {:.0}% plus their own difference.",
             MIN_GAIN * 100.0
@@ -663,13 +736,16 @@ pub fn run(
 }
 
 /// The trial loop without the servers: `measure` runs one set of settings
-/// on the workload request, and `fits` is llama.cpp's memory check. Kept
-/// apart from [`run`] so its decisions can be tested on a simulated machine.
+/// on the workload request, and `fits` is llama.cpp's memory check. If the
+/// plan's first run generates under `too_slow` tokens per second, no
+/// candidate is tried. Kept apart from [`run`] so its decisions can be
+/// tested on a simulated machine.
 fn select(
     plan: &LaunchPlan,
     changes: Vec<Change>,
     measure: &mut dyn FnMut(&LaunchPlan) -> Outcome,
     fits: &mut dyn FnMut(&LaunchPlan) -> Result<(), String>,
+    too_slow: f64,
     progress: &mut dyn FnMut(&Trial),
 ) -> Result<Selection> {
     let mut log = Log {
@@ -691,6 +767,22 @@ fn select(
         "planned settings",
         Outcome::Measured(first.clone()),
     ));
+    // Fail fast: the settings the trials change move speed by tens of
+    // percent, so none can lift a plan running under half the floor to
+    // it. Only a lighter quant or a smaller model can, and the trials vary
+    // neither. Each one would cost a server run at this slow speed.
+    if first.timed.generated_per_second < too_slow {
+        return Ok(Selection {
+            plan: plan.clone(),
+            measured: first.clone(),
+            kept: None,
+            trials: log.trials,
+            baselines: vec![first],
+            unsettled: Vec::new(),
+            unconfirmed: Vec::new(),
+            too_slow: true,
+        });
+    }
     let mut baselines = vec![first];
 
     // Runs `candidate` if llama.cpp's estimate says it fits, then the plan
@@ -799,6 +891,7 @@ fn select(
             baselines,
             unsettled,
             unconfirmed,
+            too_slow: false,
         });
     };
     let mut chosen = plan.clone();
@@ -838,6 +931,7 @@ fn select(
         baselines,
         unsettled,
         unconfirmed,
+        too_slow: false,
     })
 }
 
@@ -1029,6 +1123,94 @@ mod tests {
         assert!((m(2000.0, 40.0).score_against(&base) - 1.3).abs() < 1e-12);
     }
 
+    #[test]
+    fn requests_take_seconds_on_any_machine() {
+        // From a machine reading 1 prompt token a second to one reading
+        // 20000, and generating 0.5 to 300 tokens a second.
+        for pp in [1.0, 6.0, 50.0, 300.0, 2000.0, 20000.0] {
+            for tg in [0.5, 4.4, 15.0, 60.0, 300.0] {
+                let quick = Timed {
+                    prompt_tokens: 400,
+                    prompt_per_second: pp,
+                    generated_tokens: 32,
+                    generated_per_second: tg,
+                    draft: None,
+                };
+                let (tokens, n_predict) = request_size(&quick, 65_536);
+                let case = format!("{pp} / {tg} tok/s: {tokens} + {n_predict} tokens");
+                // No request is longer than the stretch allows...
+                assert!(
+                    tokens as f64 / pp <= PREFILL_SECONDS * MAX_STRETCH + 1e-9,
+                    "{case}"
+                );
+                assert!(
+                    f64::from(n_predict) / tg <= GENERATE_SECONDS * MAX_STRETCH + 1e-9,
+                    "{case}"
+                );
+                // ...and where the minimum sizes fit in it, they are kept.
+                if pp * PREFILL_SECONDS * MAX_STRETCH >= MIN_PROMPT_TOKENS {
+                    assert!(tokens as f64 >= MIN_PROMPT_TOKENS, "{case}");
+                }
+                if tg * GENERATE_SECONDS * MAX_STRETCH >= MIN_GENERATED_TOKENS {
+                    assert!(f64::from(n_predict) >= MIN_GENERATED_TOKENS, "{case}");
+                }
+                assert!(tokens >= 1 && n_predict >= 1, "{case}");
+            }
+        }
+        // Never more than half the context.
+        let fast = Timed {
+            prompt_tokens: 400,
+            prompt_per_second: 20000.0,
+            generated_tokens: 32,
+            generated_per_second: 100.0,
+            draft: None,
+        };
+        assert!(request_size(&fast, 4096).0 <= 2048);
+    }
+
+    #[test]
+    fn a_plan_far_below_the_floor_is_not_tuned() {
+        let plan = base_plan();
+        // The planned settings generate `tg` tok/s; trials stop below 7.5.
+        let run = |tg: f64| {
+            let mut runs = 0;
+            let mut measure = |_: &LaunchPlan| {
+                runs += 1;
+                Outcome::Measured(Measured {
+                    load_seconds: 1.0,
+                    timed: Timed {
+                        prompt_tokens: 100,
+                        prompt_per_second: 6.0,
+                        generated_tokens: 88,
+                        generated_per_second: tg,
+                        draft: None,
+                    },
+                })
+            };
+            let mut fits = |_: &LaunchPlan| Ok(());
+            let chosen = select(
+                &plan,
+                every_kind(),
+                &mut measure,
+                &mut fits,
+                7.5,
+                &mut |_| {},
+            )
+            .expect("the plan runs");
+            (chosen, runs)
+        };
+        // Under it: one run, no candidates, the plan as it was.
+        let (chosen, runs) = run(4.4);
+        assert!(chosen.too_slow);
+        assert_eq!(runs, 1);
+        assert_eq!(chosen.trials.len(), 1);
+        assert_eq!(chosen.plan, plan);
+        // Over it: the candidates are tried.
+        let (chosen, runs) = run(8.0);
+        assert!(!chosen.too_slow);
+        assert!(runs > 1);
+    }
+
     /// Runs the trial loop on a simulated machine: `speed` gives a plan's
     /// true (prefill, generation) speeds, and `machine(k)` scales run `k`
     /// (from 0), for drift or a spell of other work; 0 means the computer
@@ -1066,8 +1248,8 @@ mod tests {
                 Err("over budget".to_owned())
             }
         };
-        let chosen =
-            select(plan, changes, &mut measure, &mut check, &mut |_| {}).expect("the plan runs");
+        let chosen = select(plan, changes, &mut measure, &mut check, 0.0, &mut |_| {})
+            .expect("the plan runs");
         (chosen, runs)
     }
 

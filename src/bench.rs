@@ -500,6 +500,10 @@ pub struct BenchResult {
     pub version: u32,
     pub build: String,
     pub hardware_key: String,
+    /// The architecture llama.cpp ran as. Results without it come from
+    /// versions that used llama.cpp built for the tuner's own architecture.
+    #[serde(default)]
+    pub arch: Option<Arch>,
     pub scored: Vec<Scored>,
     pub chosen: Scored,
     pub bandwidth: MeasuredBandwidth,
@@ -521,6 +525,7 @@ impl BenchResult {
             version: RESULT_VERSION,
             build,
             hardware_key: hardware_key(hw),
+            arch: Some(hw.arch),
             scored,
             chosen,
             bandwidth,
@@ -574,7 +579,16 @@ pub fn load_result(root: &Path, build: &str, hw: &HardwareProfile) -> Option<Ben
     // treated as missing, so the sweep runs again.
     serde_json::from_slice::<BenchResult>(&bytes)
         .ok()
-        .filter(|r| r.version == RESULT_VERSION)
+        .filter(|r| r.version == RESULT_VERSION && measured_natively(r, hw))
+}
+
+/// Whether `result` was measured with the llama.cpp build `hw` runs. The
+/// hardware key cannot tell: under emulation the CPU reports the same
+/// made-up name either way.
+fn measured_natively(result: &BenchResult, hw: &HardwareProfile) -> bool {
+    // Before the field existed, llama.cpp was always built for the tuner's
+    // own architecture, which is the machine's unless it is emulated.
+    result.arch.unwrap_or(Arch::current()) == hw.arch
 }
 
 pub fn save_result(root: &Path, result: &BenchResult) -> Result<()> {
@@ -689,6 +703,37 @@ mod tests {
             backend: Backend::Cuda,
             notes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn results_measured_under_emulation_are_not_reused() {
+        let chosen = choose(&score(&parse_runs(sample()).unwrap())).unwrap();
+        let mut hw = with_gpus(&[]);
+        hw.arch = Arch::current();
+        let result = BenchResult::new(
+            "b1".into(),
+            &hw,
+            Vec::new(),
+            chosen,
+            MeasuredBandwidth::default(),
+        );
+        assert!(measured_natively(&result, &hw));
+        // The same machine seen natively after an emulated run (or the
+        // other way round): llama.cpp was another build, so measure again.
+        let mut other = hw.clone();
+        other.arch = match hw.arch {
+            Arch::Aarch64 => Arch::X86_64,
+            _ => Arch::Aarch64,
+        };
+        assert!(!measured_natively(&result, &other));
+        // Results saved before the field existed ran llama.cpp built for
+        // the tuner's own architecture: valid unless the tuner is emulated.
+        let old = BenchResult {
+            arch: None,
+            ..result
+        };
+        assert!(measured_natively(&old, &hw));
+        assert!(!measured_natively(&old, &other));
     }
 
     #[test]

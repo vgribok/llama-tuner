@@ -7,6 +7,10 @@
 //!   drops as the desktop and other apps take VRAM, for every GPU vendor.
 //! * `nvidia-smi` replaces those figures with the driver's own for NVIDIA cards.
 //!
+//! * `IsWow64Process2` reports the architecture Windows itself runs on, which
+//!   differs from this program's when the x64 build runs under emulation on
+//!   an ARM64 PC.
+//!
 //! DXGI is a system DLL and `nvidia-smi` ships with the NVIDIA driver, so this
 //! needs no PowerShell or other runtime.
 
@@ -18,12 +22,32 @@ use ::windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3,
     IDXGIFactory1,
 };
+use ::windows::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+};
+use ::windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 use ::windows::core::Interface;
 use anyhow::{Context, Result, bail};
 
-use super::{GpuInfo, GpuVendor, HardwareProfile, merge_nvidia_smi, parse_nvidia_smi_csv};
+use super::{Arch, GpuInfo, GpuVendor, HardwareProfile, merge_nvidia_smi, parse_nvidia_smi_csv};
 
 pub fn probe(profile: &mut HardwareProfile) {
+    // llama.cpp must be the native build: the x64 build under emulation ran
+    // a 12B model at 4.4 tok/s generation and 6 tok/s prefill on a
+    // Snapdragon X Elite: prefill barely faster than generation, where it
+    // normally runs several times faster.
+    if let Some(native) = native_arch()
+        && native != profile.arch
+    {
+        profile.notes.push(format!(
+            "This is the {} build of llama-tuner, running under emulation on an {} PC. It uses the native {} build of llama.cpp anyway; the llama-tuner download for this PC runs natively too.",
+            profile.arch.as_str(),
+            native.as_str(),
+            native.as_str()
+        ));
+        profile.arch = native;
+    }
+
     let mut gpus = match dxgi_adapters() {
         Ok(gpus) => gpus,
         Err(err) => {
@@ -44,6 +68,27 @@ pub fn probe(profile: &mut HardwareProfile) {
     }
 
     profile.gpus = gpus;
+}
+
+/// The architecture Windows runs on. An x64 program on an ARM64 PC runs
+/// under emulation, where CPUID and the program's own build target both say
+/// x64; `IsWow64Process2` still reports the native machine. For an emulated
+/// x64 process it returns process machine `UNKNOWN` (x64 emulation is not
+/// WOW64) and native machine `ARM64` (Microsoft Q&A 518344, "Tell if process
+/// architecture is ARM64 (x64 compatible) or x64", test output on Windows 11).
+fn native_arch() -> Option<Arch> {
+    let mut process = IMAGE_FILE_MACHINE::default();
+    let mut native = IMAGE_FILE_MACHINE::default();
+    // SAFETY: both pointers are to live locals of the type the call writes.
+    // `GetCurrentProcess` returns a pseudo-handle, which needs no closing.
+    unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) }.ok()?;
+    if native == IMAGE_FILE_MACHINE_ARM64 {
+        Some(Arch::Aarch64)
+    } else if native == IMAGE_FILE_MACHINE_AMD64 {
+        Some(Arch::X86_64)
+    } else {
+        None
+    }
 }
 
 fn dxgi_adapters() -> ::windows::core::Result<Vec<GpuInfo>> {

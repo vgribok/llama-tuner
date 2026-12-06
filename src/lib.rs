@@ -15,6 +15,7 @@ pub mod github;
 pub mod hardware;
 pub mod hf;
 pub mod paths;
+pub mod presets;
 pub mod solver;
 pub mod trial;
 pub mod validate;

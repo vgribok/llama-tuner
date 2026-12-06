@@ -1,0 +1,829 @@
+{
+ "machine": "Apple M2 Max, 38-core GPU, 96 GB (MacBook Pro 14-inch, Mac14,5), on AC power, Low Power Mode off: the machine Profile A describes",
+ "llama_cpp": "b12977",
+ "date": "2026-12-06",
+ "command": "llama-bench -m FILE -fa on -ctk CACHE -ctv CACHE -p 1024 -n 128 -d 4096,0,32768,65536 -r 3 -o json",
+ "method": "Generation (tg128) and prefill (pp1024) speed after DEPTH tokens already in the cache, f16 against q8_0. llama-bench prefills each depth once and restores it for every repetition. Four runs per file in the order f16, q8_0, q8_0, f16, so a slow drift in the machine's speed falls on both cache types alike. The 4096-token depth only warms the GPU and is left out: this GPU generated Llama 3.1 8B at 63 tok/s cold and 33 tok/s warm. tps is the median of the three repetitions. Nothing else ran on the GPU; a virtual machine used about a fifth of one CPU core. The display turned off four minutes in and macOS stayed in DarkWake (awake, display off) under caffeinate -s; run times and speeds match the awake runs in speeds.json. The battery fell from 100% to 91% on mains power.",
+ "files": [
+  {
+   "name": "Llama-3.1-8B-Instruct-Q4_K_M",
+   "repo": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+   "sha256": [
+    "b3bdbf23b47d7e6bb791c99b206deb169cd5a96362a9e3399028df2faacdc506"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 436.3,
+       "samples_tps": [
+        436.3,
+        451.6,
+        425.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 32.6,
+       "samples_tps": [
+        33.6,
+        32.6,
+        32.3
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 161.0,
+       "samples_tps": [
+        161.2,
+        138.1,
+        161.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 18.8,
+       "samples_tps": [
+        18.8,
+        18.3,
+        19.5
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 98.1,
+       "samples_tps": [
+        101.7,
+        97.5,
+        98.1
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 13.0,
+       "samples_tps": [
+        13.0,
+        12.8,
+        13.8
+       ]
+      }
+     ]
+    },
+    {
+     "run": 2,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 461.2,
+       "samples_tps": [
+        461.2,
+        458.6,
+        464.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 35.0,
+       "samples_tps": [
+        36.7,
+        35.0,
+        34.7
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 162.8,
+       "samples_tps": [
+        160.7,
+        162.8,
+        167.7
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 17.5,
+       "samples_tps": [
+        17.3,
+        17.5,
+        17.5
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 96.1,
+       "samples_tps": [
+        96.1,
+        94.8,
+        98.1
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 12.1,
+       "samples_tps": [
+        12.4,
+        12.1,
+        11.8
+       ]
+      }
+     ]
+    },
+    {
+     "run": 3,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 467.8,
+       "samples_tps": [
+        463.9,
+        467.8,
+        470.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 34.0,
+       "samples_tps": [
+        36.2,
+        32.7,
+        34.0
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 159.9,
+       "samples_tps": [
+        151.9,
+        159.9,
+        169.8
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 17.4,
+       "samples_tps": [
+        18.1,
+        17.4,
+        16.8
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 89.9,
+       "samples_tps": [
+        98.8,
+        89.4,
+        89.9
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 11.8,
+       "samples_tps": [
+        11.8,
+        11.4,
+        11.8
+       ]
+      }
+     ]
+    },
+    {
+     "run": 4,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 434.4,
+       "samples_tps": [
+        475.9,
+        434.4,
+        426.8
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 35.4,
+       "samples_tps": [
+        36.2,
+        35.0,
+        35.4
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 164.3,
+       "samples_tps": [
+        164.3,
+        158.4,
+        165.7
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 20.1,
+       "samples_tps": [
+        20.5,
+        20.1,
+        20.1
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 96.0,
+       "samples_tps": [
+        99.7,
+        94.6,
+        96.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 13.9,
+       "samples_tps": [
+        14.5,
+        13.5,
+        13.9
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "gpt-oss-20b-MXFP4",
+   "repo": "ggml-org/gpt-oss-20b-GGUF",
+   "sha256": [
+    "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 770.8,
+       "samples_tps": [
+        770.8,
+        769.7,
+        823.2
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 62.0,
+       "samples_tps": [
+        69.6,
+        62.0,
+        61.1
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 372.6,
+       "samples_tps": [
+        349.3,
+        379.2,
+        372.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 41.6,
+       "samples_tps": [
+        43.6,
+        41.6,
+        40.9
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 227.2,
+       "samples_tps": [
+        227.2,
+        218.6,
+        233.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 31.2,
+       "samples_tps": [
+        33.3,
+        31.2,
+        31.2
+       ]
+      }
+     ]
+    },
+    {
+     "run": 2,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 857.0,
+       "samples_tps": [
+        826.8,
+        861.9,
+        857.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 62.0,
+       "samples_tps": [
+        65.9,
+        62.0,
+        60.2
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 370.4,
+       "samples_tps": [
+        370.4,
+        374.1,
+        369.7
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 38.3,
+       "samples_tps": [
+        38.5,
+        38.3,
+        38.3
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 237.5,
+       "samples_tps": [
+        237.5,
+        241.5,
+        225.8
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 26.1,
+       "samples_tps": [
+        26.4,
+        24.3,
+        26.1
+       ]
+      }
+     ]
+    },
+    {
+     "run": 3,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 839.3,
+       "samples_tps": [
+        829.5,
+        861.7,
+        839.3
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 62.6,
+       "samples_tps": [
+        63.2,
+        62.5,
+        62.6
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 375.2,
+       "samples_tps": [
+        363.4,
+        380.4,
+        375.2
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 38.1,
+       "samples_tps": [
+        39.0,
+        38.1,
+        37.0
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 220.3,
+       "samples_tps": [
+        211.2,
+        220.3,
+        220.7
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 28.4,
+       "samples_tps": [
+        28.5,
+        28.4,
+        28.0
+       ]
+      }
+     ]
+    },
+    {
+     "run": 4,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 833.7,
+       "samples_tps": [
+        838.2,
+        824.1,
+        833.7
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 62.3,
+       "samples_tps": [
+        69.6,
+        60.8,
+        62.3
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 359.8,
+       "samples_tps": [
+        348.1,
+        359.8,
+        380.4
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 39.1,
+       "samples_tps": [
+        40.9,
+        39.1,
+        36.7
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 224.6,
+       "samples_tps": [
+        244.0,
+        224.6,
+        224.1
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 30.7,
+       "samples_tps": [
+        30.7,
+        31.8,
+        30.6
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Qwen4-35B-A3B-UD-Q6_K_XL",
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "sha256": [
+    "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 722.0,
+       "samples_tps": [
+        728.4,
+        722.0,
+        700.8
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 44.5,
+       "samples_tps": [
+        44.5,
+        43.0,
+        46.7
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 557.2,
+       "samples_tps": [
+        628.9,
+        551.5,
+        557.2
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 42.8,
+       "samples_tps": [
+        43.4,
+        42.8,
+        41.9
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 570.2,
+       "samples_tps": [
+        584.0,
+        511.7,
+        570.2
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 41.3,
+       "samples_tps": [
+        42.5,
+        39.1,
+        41.3
+       ]
+      }
+     ]
+    },
+    {
+     "run": 2,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 648.4,
+       "samples_tps": [
+        648.4,
+        638.9,
+        702.9
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 46.1,
+       "samples_tps": [
+        46.4,
+        46.1,
+        45.4
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 576.4,
+       "samples_tps": [
+        576.4,
+        562.5,
+        580.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 43.9,
+       "samples_tps": [
+        44.2,
+        42.7,
+        43.9
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 552.9,
+       "samples_tps": [
+        566.5,
+        548.1,
+        552.9
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 41.1,
+       "samples_tps": [
+        42.9,
+        40.3,
+        41.1
+       ]
+      }
+     ]
+    },
+    {
+     "run": 3,
+     "cache": "q8_0",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 729.0,
+       "samples_tps": [
+        740.4,
+        729.0,
+        725.5
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 44.9,
+       "samples_tps": [
+        42.2,
+        45.0,
+        44.9
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 578.7,
+       "samples_tps": [
+        582.2,
+        578.7,
+        560.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 43.4,
+       "samples_tps": [
+        43.4,
+        42.2,
+        43.7
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 553.4,
+       "samples_tps": [
+        538.4,
+        553.4,
+        553.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 41.1,
+       "samples_tps": [
+        41.7,
+        39.8,
+        41.1
+       ]
+      }
+     ]
+    },
+    {
+     "run": 4,
+     "cache": "f16",
+     "tests": [
+      {
+       "test": "pp1024",
+       "depth": 0,
+       "tps": 735.8,
+       "samples_tps": [
+        735.8,
+        716.4,
+        749.0
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 0,
+       "tps": 46.2,
+       "samples_tps": [
+        46.2,
+        46.3,
+        42.5
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 32768,
+       "tps": 598.9,
+       "samples_tps": [
+        606.9,
+        581.0,
+        598.9
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 32768,
+       "tps": 42.4,
+       "samples_tps": [
+        43.3,
+        42.4,
+        40.5
+       ]
+      },
+      {
+       "test": "pp1024",
+       "depth": 65536,
+       "tps": 558.6,
+       "samples_tps": [
+        686.5,
+        529.8,
+        558.6
+       ]
+      },
+      {
+       "test": "tg128",
+       "depth": 65536,
+       "tps": 40.4,
+       "samples_tps": [
+        39.7,
+        40.4,
+        40.6
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

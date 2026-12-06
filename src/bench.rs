@@ -404,18 +404,27 @@ pub fn score(runs: &[BenchRun]) -> Vec<Scored> {
 }
 
 /// The configuration to use. Among those within `TIE` of the best, prefer
-/// ones that save memory or CPU at no measurable cost: flash attention on
-/// (smaller compute buffers), then a q8_0 cache (half the size of f16, with
-/// negligible quality loss), then fewer threads (more left for the OS).
+/// flash attention on (smaller compute buffers), then an f16 cache, then
+/// fewer threads (more left for the OS).
+///
+/// The sweep runs with an almost empty cache, where the cache type cannot
+/// show its cost: a q8_0 cache generates as fast as f16 there, and slower
+/// deep into a conversation on most hardware measured. On an M2 Max, 11%
+/// slower at 32K and 64K tokens for Llama 3.1 8B (testdata/measured/depth.json);
+/// on one A100, 55% of f16's speed at 64K, as published by others (sotaaz.com,
+/// "llama.cpp KV Cache Quantization, Measured on One A100"). So a tie keeps f16; the solver still
+/// gives a quant q8_0 when f16 does not fit it.
 pub fn choose(scored: &[Scored]) -> Option<Scored> {
     let best = scored.first()?.score;
     scored
         .iter()
         .filter(|s| s.score >= best * (1.0 - TIE))
+        // `max_by_key` compares the tuples field by field, so each field only
+        // breaks ties left by the ones before it.
         .max_by_key(|s| {
             (
                 s.config.flash_attn,
-                s.config.kv_cache_type == KvCacheType::Q8_0,
+                s.config.kv_cache_type == KvCacheType::F16,
                 std::cmp::Reverse(s.config.threads),
             )
         })
@@ -628,10 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn near_ties_prefer_the_smaller_cache() {
+    fn near_ties_keep_the_f16_cache() {
         let chosen = choose(&score(&parse_runs(sample()).unwrap())).unwrap();
-        // q8_0 is within 0.5% of f16, so its half-size cache wins.
-        assert_eq!(chosen.config.kv_cache_type, KvCacheType::Q8_0);
+        // q8_0 is within 0.5% of f16 with an empty cache, which says nothing
+        // about its cost deep into a conversation, so f16 stays.
+        assert_eq!(chosen.config.kv_cache_type, KvCacheType::F16);
         assert!(chosen.config.flash_attn);
         assert_eq!(BaseFlags::from(chosen.config).threads, Some(8));
     }

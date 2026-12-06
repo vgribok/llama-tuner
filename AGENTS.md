@@ -11,6 +11,7 @@
    * Verify every downloaded asset against the SHA-256 `digest` GitHub publishes for it before extracting. Refuse archive entries that would land outside the target directory.
    * Windows CUDA builds need the matching `cudart-llama-bin-win-cuda-<ver>-x64.zip` extracted alongside. Choose CUDA 13.x only if the driver is R580+ and every NVIDIA GPU has compute capability ≥ 7.5; otherwise CUDA 12.4.
 2. **Zero External Runtime Dependencies:** The compiled Rust binary must run standalone on clean macOS (Apple Silicon), Windows x64, and Windows ARM64 systems without requiring Python, PowerShell, or Node.js at runtime.
+   * Windows builds link the C runtime statically (`.cargo/config.toml`, `+crt-static` for every MSVC target). Rust's MSVC targets otherwise import `VCRUNTIME140.dll`, which comes with the Visual C++ Redistributable, not with Windows, so the program would not start on a clean machine. The release workflow fails if a Windows binary imports `vcruntime*` or `msvcp*`.
 3. **Cross-Platform Compilation Safety:** Platform-specific APIs (e.g., Windows DXGI or macOS `sysctl`) must be cleanly isolated behind `#[cfg(target_os = "windows")]` and `#[cfg(target_os = "macos")]` modules so `cargo clippy` passes cleanly on all targets, including cross-target checks from a Mac. Avoid dependencies whose build scripts compile C for Windows targets.
 4. **Local-Only Server:** Generated launchers bind `llama-server` to `--host 127.0.0.1` explicitly and use `--cors-origins localhost` (llama.cpp's own default is `*`). Never emit `--tools` (it lets the model run shell commands and edit files). Never write an API key or token into a generated file; if the user wants auth, llama.cpp reads `LLAMA_API_KEY` from the environment.
 5. **No model is special:** the tuner must reach good settings for any GGUF llama.cpp can run, from the file's own metadata and this machine's measurements. No model names, families or per-model constants in the logic; architecture facts that llama.cpp itself hard-codes per architecture (block layouts in `gguf/mod.rs`) are the one exception, and are mirrored from its source.
@@ -52,6 +53,10 @@ src/
 testdata/
 ├── models/              # Real models' headers as the solver reads them (`inspect --json`)
 └── measured/            # Single files with speeds measured on real hardware
+.cargo/config.toml       # Static C runtime for Windows builds
+.github/workflows/
+├── ci.yml               # fmt, clippy and tests on macOS arm64, Windows x64 and Windows ARM64
+└── release.yml          # On a vX.Y.Z tag: checks, the three archives, SHA256SUMS, a draft release
 ```
 
 ## Key Domain Rules for the Solver (`src/solver.rs`)
@@ -81,6 +86,7 @@ testdata/
 
 ## Development & Verification Workflow
 1. After every change run `cargo fmt`, `cargo clippy --all-targets` (natively and with `--target x86_64-pc-windows-msvc` and `--target aarch64-pc-windows-msvc`), and `cargo test`.
+   * GitHub Actions repeats the checks natively on macOS arm64, Windows x64 and Windows ARM64 (`.github/workflows/ci.yml`), so the tests also run on Windows. A tag `vX.Y.Z` matching `Cargo.toml` runs `.github/workflows/release.yml`: the same checks, the three archives, `SHA256SUMS` and a draft release. Pin every action to a full commit SHA with its version in a comment, give each job only the token permissions it uses, and pass event values (tag names, refs) to scripts through `env:`, never by `${{ }}` inside `run:`. Lint workflow changes with `actionlint`. The repository is private: a macOS minute costs about ten Linux minutes of the monthly allowance, and build attestations run only once it is public.
 2. Include unit tests in `src/solver.rs` covering three canonical hardware profiles:
    * **Profile A:** macOS M2 Max (96 GB Unified RAM, 38-core Metal GPU)
    * **Profile B:** Windows x64 Dual-GPU (RTX 3090 Ti 24 GB + RTX 5060 Ti 16 GB with 8 GB reserve, 192 GB DDR5)

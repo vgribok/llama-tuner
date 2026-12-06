@@ -1,0 +1,169 @@
+# Builds the release archives for macOS arm64, Windows x64 and Windows ARM64.
+#
+# - Pushing a tag vX.Y.Z (matching the version in Cargo.toml) runs the CI
+#   checks, builds the archives and creates a draft release with them and
+#   their SHA-256 sums. Nothing is public until the draft is published by hand.
+# - Running this workflow by hand ("Run workflow") builds the archives as
+#   downloads of the run and creates no release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - name: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A release named after one version must contain that version.
+      - name: Version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version found in Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc --version
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      # llama-tuner must start on a clean Windows machine, which has no Visual
+      # C++ Redistributable: the executable may import no DLL from it.
+      - name: Check the C runtime is built in
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "target/$env:TARGET/release/llama-tuner.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          $imports = & $dumpbin /nologo /dependents $exe | Out-String
+          Write-Output $imports
+          if ($imports -match '(?i)vcruntime|msvcp') {
+            throw 'llama-tuner.exe loads the Visual C++ runtime from a DLL that clean Windows lacks; see .cargo/config.toml'
+          }
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dir="llama-tuner-$VERSION-$PLATFORM"
+          mkdir "$dir"
+          cp "target/$TARGET/release/llama-tuner" LICENSE README.md "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $dir = "llama-tuner-$env:VERSION-$env:PLATFORM"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item "target/$env:TARGET/release/llama-tuner.exe", LICENSE, README.md $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: llama-tuner-${{ steps.version.outputs.version }}-${{ matrix.name }}.*
+          if-no-files-found: error
+          # Private repositories have little artifact storage; a release keeps
+          # its own copy of the archives.
+          retention-days: 7
+
+  publish:
+    name: Draft release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the draft release
+      id-token: write # sign build attestations (public repositories only)
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum llama-tuner-* > SHA256SUMS
+          cat SHA256SUMS
+
+      # Attestations record which workflow run built each archive
+      # (`gh attestation verify`). GitHub offers them in private repositories
+      # only on Enterprise Cloud, so this runs once the repository is public.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/llama-tuner-*
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          flags=(--draft --verify-tag --generate-notes)
+          # 0.x versions are alpha; so are versions with a suffix (1.0.0-rc.1).
+          case "$version" in
+            0.* | *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "llama-tuner $version" "${flags[@]}"

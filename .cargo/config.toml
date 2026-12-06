@@ -1,0 +1,12 @@
+# Windows builds carry the C runtime inside the executable.
+#
+# Rust's MSVC targets load the C runtime from VCRUNTIME140.dll by default. That
+# DLL comes with the Visual C++ Redistributable, not with Windows, so on a clean
+# Windows machine the program would not start at all ("VCRUNTIME140.dll was not
+# found"), and llama-tuner must run on clean Windows (AGENTS.md, hard constraint
+# 2). `+crt-static` links the runtime, Universal CRT included, into the .exe.
+# One cfg entry covers x64 and ARM64 alike: ripgrep set the flag per target, and
+# its ARM64 release shipped without it (BurntSushi/ripgrep issue #3607). The
+# release workflow checks each Windows binary's imports for the runtime DLLs.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

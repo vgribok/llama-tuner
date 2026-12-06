@@ -4,16 +4,33 @@ llama-tuner sets up [llama.cpp](https://github.com/ggml-org/llama.cpp) for the m
 
 You don't need to know what Q4_K_M, `-ngl` or `--tensor-split` mean. Every decision is printed with the reason for it, and every choice can be overridden.
 
-> **Status: alpha.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 (NVIDIA, AMD and Intel GPUs) and Windows ARM64 builds compile and pass their checks, but have not yet been run on real Windows hardware. There are no prebuilt llama-tuner binaries yet, so you build it from source. Commands, options and output may still change.
+> **Status: alpha.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 (NVIDIA, AMD and Intel GPUs) and Windows ARM64 builds compile and pass their checks, but have not yet been run on real Windows hardware. Prebuilt binaries come with each GitHub release; until the first one, build from source. Commands, options and output may still change.
 
 ## What you need
 
-- **To build:** a current stable Rust toolchain from [rustup.rs](https://rustup.rs) (developed with Rust 1.100).
+- **To build from source:** a current stable Rust toolchain from [rustup.rs](https://rustup.rs) (developed with Rust 1.100).
 - **To run:**
   - macOS on Apple Silicon, Windows 10/11 on x64, or Windows 11 on ARM64.
   - Nothing else needs installing: no Python, PowerShell modules, Node.js or C compiler. llama-tuner downloads llama.cpp's official release itself.
   - An internet connection for GitHub and Hugging Face.
   - Disk space for the model: from a few GB for small models to tens of GB for large ones.
+
+## Download
+
+Each release on the GitHub Releases page has one archive per platform. Each archive holds the program, this README and the license.
+
+| File | For |
+|---|---|
+| `llama-tuner-<version>-macos-arm64.tar.gz` | macOS on Apple Silicon |
+| `llama-tuner-<version>-windows-x64.zip` | Windows 10 or 11 on x64 |
+| `llama-tuner-<version>-windows-arm64.zip` | Windows 11 on ARM64 |
+
+`SHA256SUMS` in the same release lists each archive's SHA-256. On macOS, check a download with `shasum -a 256 -c SHA256SUMS --ignore-missing`. On Windows, compare the output of `Get-FileHash <file>` with the list.
+
+The binaries are not signed yet, so the operating system treats them as coming from an unknown developer:
+
+- **macOS** refuses to open a program downloaded with a browser until you clear its quarantine mark: `xattr -d com.apple.quarantine llama-tuner`.
+- **Windows** may warn about an unrecognized app; choose "More info", then "Run anyway". `Unblock-File .\llama-tuner.exe` clears the downloaded-file mark. With Smart App Control turned on, Windows may block an unsigned program outright.
 
 ## Build
 
@@ -273,6 +290,10 @@ The tests check the planner against the headers of several real models in `testd
 ```sh
 llama-tuner inspect --hf unsloth/Llama-3.1-8B-Instruct-GGUF --json > testdata/models/llama-3.1-8b.json
 ```
+
+GitHub Actions runs the formatting check, clippy and the tests natively on macOS arm64, Windows x64 and Windows ARM64, for every push to `main` and every pull request (`.github/workflows/ci.yml`). Changes to documentation alone are skipped.
+
+To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release.
 
 `AGENTS.md` holds the design rules and the reasoning behind them; `Requirements.md` holds the original requirements.
 

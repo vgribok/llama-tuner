@@ -135,49 +135,59 @@ impl TensorInfo {
     }
 }
 
-/// `(elements per block, bytes per block)` for each ggml tensor type, from
-/// `ggml/include/ggml.h` and the block layouts in `ggml/src/ggml-common.h`.
+/// Each ggml tensor type: `(id, name, elements per block, bytes per block)`,
+/// from `ggml/include/ggml.h` and the block layouts in `ggml/src/ggml-common.h`.
+const QK_K: u64 = 256;
+const GGML_TYPES: &[(u32, &str, u64, u64)] = &[
+    (0, "F32", 1, 4),
+    (1, "F16", 1, 2),
+    (2, "Q4_0", 32, 18),
+    (3, "Q4_1", 32, 20),
+    (6, "Q5_0", 32, 22),
+    (7, "Q5_1", 32, 24),
+    (8, "Q8_0", 32, 34),
+    (9, "Q8_1", 32, 36),
+    (10, "Q2_K", QK_K, 84),
+    (11, "Q3_K", QK_K, 110),
+    (12, "Q4_K", QK_K, 144),
+    (13, "Q5_K", QK_K, 176),
+    (14, "Q6_K", QK_K, 210),
+    (15, "Q8_K", QK_K, 292),
+    (16, "IQ2_XXS", QK_K, 66),
+    (17, "IQ2_XS", QK_K, 74),
+    (18, "IQ3_XXS", QK_K, 98),
+    (19, "IQ1_S", QK_K, 50),
+    (20, "IQ4_NL", 32, 18),
+    (21, "IQ3_S", QK_K, 110),
+    (22, "IQ2_S", QK_K, 82),
+    (23, "IQ4_XS", QK_K, 136),
+    (24, "I8", 1, 1),
+    (25, "I16", 1, 2),
+    (26, "I32", 1, 4),
+    (27, "I64", 1, 8),
+    (28, "F64", 1, 8),
+    (29, "IQ1_M", QK_K, 56),
+    (30, "BF16", 1, 2),
+    (34, "TQ1_0", QK_K, 54),
+    (35, "TQ2_0", QK_K, 66),
+    (39, "MXFP4", 32, 17),
+    (40, "NVFP4", 64, 36),
+    (41, "Q1_0", 128, 18),
+    (42, "Q2_0", 64, 18),
+    (43, "F8_E4M3", 1, 1),
+];
+
+/// `(elements per block, bytes per block)` of a ggml tensor type.
 pub fn ggml_type_layout(ggml_type: u32) -> Option<(u64, u64)> {
-    const QK_K: u64 = 256;
-    Some(match ggml_type {
-        0 => (1, 4),       // F32
-        1 => (1, 2),       // F16
-        2 => (32, 18),     // Q4_0
-        3 => (32, 20),     // Q4_1
-        6 => (32, 22),     // Q5_0
-        7 => (32, 24),     // Q5_1
-        8 => (32, 34),     // Q8_0
-        9 => (32, 36),     // Q8_1
-        10 => (QK_K, 84),  // Q2_K
-        11 => (QK_K, 110), // Q3_K
-        12 => (QK_K, 144), // Q4_K
-        13 => (QK_K, 176), // Q5_K
-        14 => (QK_K, 210), // Q6_K
-        15 => (QK_K, 292), // Q8_K
-        16 => (QK_K, 66),  // IQ2_XXS
-        17 => (QK_K, 74),  // IQ2_XS
-        18 => (QK_K, 98),  // IQ3_XXS
-        19 => (QK_K, 50),  // IQ1_S
-        20 => (32, 18),    // IQ4_NL
-        21 => (QK_K, 110), // IQ3_S
-        22 => (QK_K, 82),  // IQ2_S
-        23 => (QK_K, 136), // IQ4_XS
-        24 => (1, 1),      // I8
-        25 => (1, 2),      // I16
-        26 => (1, 4),      // I32
-        27 => (1, 8),      // I64
-        28 => (1, 8),      // F64
-        29 => (QK_K, 56),  // IQ1_M
-        30 => (1, 2),      // BF16
-        34 => (QK_K, 54),  // TQ1_0
-        35 => (QK_K, 66),  // TQ2_0
-        39 => (32, 17),    // MXFP4
-        40 => (64, 36),    // NVFP4
-        41 => (128, 18),   // Q1_0
-        42 => (64, 18),    // Q2_0
-        43 => (1, 1),      // F8_E4M3
-        _ => return None,
-    })
+    GGML_TYPES
+        .iter()
+        .find(|t| t.0 == ggml_type)
+        .map(|&(_, _, block, bytes)| (block, bytes))
+}
+
+/// llama.cpp's name of a ggml tensor type, such as `Q4_K`.
+pub fn ggml_type_name(ggml_type: u32) -> Option<&'static str> {
+    GGML_TYPES.iter().find(|t| t.0 == ggml_type).map(|t| t.1)
 }
 
 /// The parsed header of one GGUF file.

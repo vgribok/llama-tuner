@@ -13,11 +13,12 @@
 
 pub mod reader;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use self::reader::{GgufError, GgufFile, MetaValue, TensorInfo};
+use self::reader::{GgufError, GgufFile, MetaValue, TensorInfo, ggml_type_name};
 
 /// How a block remembers earlier tokens, which decides its cache size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +332,11 @@ pub struct WeightBreakdown {
     pub mtp_bytes: u64,
     /// Weight elements in the main blocks, for bits per weight.
     pub block_params: u64,
+    /// The main blocks' weight elements by ggml type (`Q4_K`, `Q6_K`, ...),
+    /// for [`WeightBreakdown::quality_bits_per_weight`]. Empty in files read
+    /// before it was recorded.
+    #[serde(default)]
+    pub block_params_by_type: BTreeMap<String, u64>,
 }
 
 impl WeightBreakdown {
@@ -359,12 +365,17 @@ impl WeightBreakdown {
             } else if let Some((block, tensor)) = block_tensor(&t.name) {
                 if block >= n {
                     w.mtp_bytes += bytes;
-                } else if is_routed_expert(tensor) {
-                    w.block_expert_bytes[block] += bytes;
-                    w.block_params += t.n_elements().unwrap_or(0);
                 } else {
-                    w.block_dense_bytes[block] += bytes;
-                    w.block_params += t.n_elements().unwrap_or(0);
+                    if is_routed_expert(tensor) {
+                        w.block_expert_bytes[block] += bytes;
+                    } else {
+                        w.block_dense_bytes[block] += bytes;
+                    }
+                    let elements = t.n_elements().unwrap_or(0);
+                    w.block_params += elements;
+                    // `n_bytes` above succeeded, so the type is known.
+                    let name = ggml_type_name(t.ggml_type).unwrap_or("unknown");
+                    *w.block_params_by_type.entry(name.to_owned()).or_default() += elements;
                 }
             } else {
                 has_output_weight |= t.name == "output.weight";
@@ -414,7 +425,37 @@ impl WeightBreakdown {
         }
         self.block_bytes() as f64 * 8.0 / self.block_params as f64
     }
+
+    /// Bits per weight as a measure of quality: [`Self::block_bits_per_weight`],
+    /// with each weight in a format that buys less than its bits counted at
+    /// what it is worth ([`QUALITY_BITS`]). Speed and memory still use the
+    /// bytes the file stores.
+    pub fn quality_bits_per_weight(&self) -> f64 {
+        if self.block_params == 0 {
+            return 0.0;
+        }
+        let excess: f64 = QUALITY_BITS
+            .iter()
+            .filter_map(|&(name, stored, worth)| {
+                let n = *self.block_params_by_type.get(name)?;
+                Some((stored - worth) * n as f64)
+            })
+            .sum();
+        (self.block_bytes() as f64 * 8.0 - excess) / self.block_params as f64
+    }
 }
+
+/// Formats that store more bits than they are worth in quality:
+/// `(type, bits stored, bits worth)`. Q4_1 and Q5_1 add a minimum to
+/// Q4_0's and Q5_0's one scale per 32 weights. llama.cpp's own table shows
+/// the K-quant mix of each class, mostly Q4_K or Q5_K, beating them while no
+/// larger (tools/quantize/quantize.cpp, Llama-3-8B: Q4_K_S 4.37 GB +0.2689
+/// perplexity against Q4_1 4.78 GB +0.4511; Q5_K_S 5.21 GB +0.1049 against
+/// Q5_1 5.65 GB +0.1062). So they count at most at the 4.5 and 5.5 bits of
+/// Q4_K and Q5_K, which ranks them below the K-quants they lose to. Q4_0
+/// and Q5_0 also lose to those mixes but store no more bits than Q4_K and
+/// Q5_K, so they already rank no higher.
+pub const QUALITY_BITS: &[(&str, f64, f64)] = &[("Q4_1", 5.0, 4.5), ("Q5_1", 6.0, 5.5)];
 
 /// `blk.12.ffn_down_exps.weight` → `Some((12, "ffn_down_exps.weight"))`.
 fn block_tensor(name: &str) -> Option<(usize, &str)> {

@@ -604,8 +604,9 @@ impl Setup<'_> {
 }
 
 /// Runs the trials from `plan` and returns the settings that measured best.
-/// Fails only if the baseline itself does not run; the caller then falls
-/// back to llama.cpp's fitter, as after a failed live check.
+/// Fails only if the baseline itself does not run. A server that failed
+/// comes back as [`validate::LoadError`] or [`validate::RequestError`], so
+/// the caller can change the plan the way its log points to.
 pub fn run(
     setup: &Setup,
     plan: &LaunchPlan,
@@ -626,8 +627,18 @@ pub fn run(
         let quick = server.complete(&validate::short_prompt(), 32)?;
         let (tokens, n_predict) = request_size(&quick, plan.context_tokens);
         let prompt = code_prompt(&server, tokens)?;
-        let first = timed_outcome(|| sample(&server, &prompt, n_predict));
+        // A failed request is kept as it came, so the caller can change the
+        // plan the way the server's log points to; `Outcome` keeps only text.
+        let mut failed = None;
+        let first = timed_outcome(|| {
+            sample(&server, &prompt, n_predict).inspect_err(|err| {
+                failed = err.downcast_ref::<validate::RequestError>().cloned();
+            })
+        });
         server.stop();
+        if let (Outcome::Failed(_), Some(err)) = (&first, failed) {
+            return Err(err.into());
+        }
         (prompt, n_predict, first)
     };
     let mut first = Some(first);

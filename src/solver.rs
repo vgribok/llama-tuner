@@ -427,6 +427,16 @@ pub struct DeviceEstimate {
     pub usable_bytes: u64,
 }
 
+/// System RAM a plan takes: with unified memory (Apple Silicon) the GPU's
+/// share is RAM too, so it counts with the host's.
+fn ram_needed_bytes(device_bytes: &[u64], host_bytes: u64, unified_memory: bool) -> u64 {
+    if unified_memory {
+        device_bytes.iter().sum::<u64>() + host_bytes
+    } else {
+        host_bytes
+    }
+}
+
 /// Memory figures behind a [`LaunchPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MemoryEstimate {
@@ -448,6 +458,14 @@ pub struct MemoryEstimate {
     /// Bytes each generated token reads on every device together, as in
     /// the speed prediction.
     pub reads_per_token: u64,
+}
+
+impl MemoryEstimate {
+    /// System RAM this plan takes (see [`ram_needed_bytes`]).
+    pub fn ram_needed_bytes(&self, unified_memory: bool) -> u64 {
+        let devices: Vec<u64> = self.devices.iter().map(|d| d.planned_bytes).collect();
+        ram_needed_bytes(&devices, self.host_bytes, unified_memory)
+    }
 }
 
 /// The solver's answer: which quant to download and how to place it.
@@ -1115,7 +1133,12 @@ pub fn numeric_range_regex(lo: u32, hi: u32) -> String {
 #[derive(Clone, Copy)]
 struct Candidate<'a> {
     variant: &'a QuantVariant,
+    /// Bits per weight the blocks store, as the plan reports them.
     bpw: f64,
+    /// Bits per weight as a measure of quality, which ranks candidates and
+    /// places them in tiers and in Auto's range
+    /// ([`WeightBreakdown::quality_bits_per_weight`]).
+    quality: f64,
     tier: QualityTier,
 }
 
@@ -1567,11 +1590,7 @@ pub fn solve(
     if p.host.mmap_lazy {
         notes.push("Weights in system RAM exceed 70% of physical memory, so they load via mmap and lazy reads.".into());
     }
-    let ram_needed = if budget.unified_memory {
-        p.device_bytes.iter().sum::<u64>() + p.host.bytes
-    } else {
-        p.host.bytes
-    };
+    let ram_needed = ram_needed_bytes(&p.device_bytes, p.host.bytes, budget.unified_memory);
     if ram_needed > hw.memory.available_bytes {
         notes.push(format!(
             "This plan needs about {} of RAM but only {} was free when probed; close other apps before launching.",
@@ -1744,9 +1763,10 @@ pub fn reach_floor_note(reads_per_token: u64, tps: f64, floor: u32) -> String {
 }
 
 /// The variants the priority allows, tier by tier in fallback order, each
-/// tier best first: highest BPW (capped at [`MAX_USEFUL_BPW`]), then the
-/// smaller file. Tiers are bands of BPW, so for Auto (all three tiers) the
-/// whole list runs from heaviest to lightest.
+/// tier best first: highest quality bits per weight (capped at
+/// [`MAX_USEFUL_BPW`]), then the smaller file. Tiers are bands of the same
+/// figure, so for Auto (all three tiers) the whole list runs from best to
+/// worst.
 fn candidates(
     model: &ModelCandidate,
     priority: QualityPriority,
@@ -1755,16 +1775,17 @@ fn candidates(
         .variants
         .iter()
         .map(|variant| {
-            let bpw = variant.weights.block_bits_per_weight();
+            let quality = variant.weights.quality_bits_per_weight();
             Candidate {
                 variant,
-                bpw,
-                tier: QualityTier::for_bits_per_weight(bpw),
+                bpw: variant.weights.block_bits_per_weight(),
+                quality,
+                tier: QualityTier::for_bits_per_weight(quality),
             }
         })
         .collect();
     all.sort_by(|a, b| {
-        let score = |c: &Candidate| c.bpw.min(MAX_USEFUL_BPW);
+        let score = |c: &Candidate| c.quality.min(MAX_USEFUL_BPW);
         score(b).total_cmp(&score(a)).then(
             a.variant
                 .weights
@@ -1823,7 +1844,7 @@ fn tier_pick(fits: &[Fit], priority: QualityPriority) -> Option<usize> {
 /// [`NOTICEABLE_SPEEDUP`] faster than it. Returns the chosen index into
 /// `fits` (ordered heaviest first) and a note explaining the choice.
 fn auto_pick(fits: &[Fit], floor: u32, has_gpu: bool) -> Option<(usize, String)> {
-    let in_range = |f: &Fit| (AUTO_MIN_BPW..=AUTO_MAX_BPW).contains(&f.candidate.bpw);
+    let in_range = |f: &Fit| (AUTO_MIN_BPW..=AUTO_MAX_BPW).contains(&f.candidate.quality);
     // Without measurements the speed is unknown and the floor is not applied.
     let fast = |f: &Fit| f.tps.is_none_or(|t| t >= f64::from(floor));
     let on_gpu = |f: &Fit| !has_gpu || f.placement.fully_on_gpu();
@@ -1866,7 +1887,7 @@ fn auto_pick(fits: &[Fit], floor: u32, has_gpu: bool) -> Option<(usize, String)>
     } else {
         let i = fits
             .iter()
-            .position(|f| f.candidate.bpw >= AUTO_MIN_BPW)
+            .position(|f| f.candidate.quality >= AUTO_MIN_BPW)
             .or_else(|| fits.iter().position(on_gpu))
             .or((!fits.is_empty()).then_some(0))?;
         (i, Step::OutOfRange)
@@ -1928,14 +1949,14 @@ fn auto_pick(fits: &[Fit], floor: u32, has_gpu: bool) -> Option<(usize, String)>
 
     // Name the next heavier quant that also fits, and why it lost. Quants
     // above Q8_0 rank equal, so among those take the first: the smaller file.
-    let score = |f: &Fit| f.candidate.bpw.min(MAX_USEFUL_BPW);
+    let score = |f: &Fit| f.candidate.quality.min(MAX_USEFUL_BPW);
     let next_heavier = fits[..index].last().and_then(|last| {
         fits[..index]
             .iter()
             .find(|f| score(f).total_cmp(&score(last)).is_eq())
     });
     if let Some(heavier) = next_heavier {
-        let why = if heavier.candidate.bpw > AUTO_MAX_BPW {
+        let why = if heavier.candidate.quality > AUTO_MAX_BPW {
             "it is above the Q6 class, where quality gains are small".to_owned()
         } else if !on_gpu(heavier) && on_gpu(&fits[index]) {
             "it would spill into system RAM".to_owned()
@@ -2337,16 +2358,28 @@ mod tests {
     /// how fast. This is the space Auto chooses from.
     struct QuantOption {
         label: String,
-        bpw: f64,
+        /// Bits per weight of quality, as AGENTS.md ("Quant tiers") defines
+        /// them: the bits the blocks store, with Q4_1 and Q5_1 weights
+        /// counted at the 4.5 and 5.5 bits of the K-quants that beat them,
+        /// half a bit less than they store.
+        quality: f64,
         tps: Option<f64>,
         on_gpu: bool,
     }
 
     impl QuantOption {
-        /// Quality rank: bits per weight, capped where quality stops improving.
+        /// Quality rank, capped where quality stops improving.
         fn score(&self) -> f64 {
-            self.bpw.min(MAX_USEFUL_BPW)
+            self.quality.min(MAX_USEFUL_BPW)
         }
+    }
+
+    fn quality_of(w: &WeightBreakdown) -> f64 {
+        let overstated: u64 = ["Q4_1", "Q5_1"]
+            .iter()
+            .filter_map(|t| w.block_params_by_type.get(*t))
+            .sum();
+        w.block_bits_per_weight() - 0.5 * overstated as f64 / w.block_params as f64
     }
 
     fn options(
@@ -2368,7 +2401,7 @@ mod tests {
                 Some(QuantOption {
                     on_gpu: fully_on_gpu(&plan, &m.metadata),
                     label: plan.quant,
-                    bpw: plan.bits_per_weight,
+                    quality: quality_of(&v.weights),
                     tps: plan.predicted_tps,
                 })
             })
@@ -2525,6 +2558,72 @@ mod tests {
                                 | SolverError::NoMatchingQuant { .. },
                             ) => {}
                             Err(e) => panic!("{name} on {scenario}: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The format holding most of a file's block weights, such as `Q4_K`.
+    fn main_format(v: &QuantVariant) -> Option<&str> {
+        v.weights
+            .block_params_by_type
+            .iter()
+            .max_by_key(|(_, n)| **n)
+            .map(|(t, _)| t.as_str())
+    }
+
+    /// The K-quant format whose mix llama.cpp's own table shows beating a
+    /// file of `format` while no larger (tools/quantize/quantize.cpp,
+    /// Llama-3-8B: Q4_K_S 4.37 GB +0.2689 perplexity against Q4_1 4.78 GB
+    /// +0.4511; Q5_K_S 5.21 GB +0.1049 against Q5_1 5.65 GB +0.1062).
+    fn beaten_by(format: &str) -> Option<&'static str> {
+        match format {
+            "Q4_1" => Some("Q4_K"),
+            "Q5_1" => Some("Q5_K"),
+            _ => None,
+        }
+    }
+
+    /// No plan chooses a file whose blocks are mostly Q4_1 or Q5_1 while
+    /// the repository has a file no larger whose blocks are mostly the
+    /// K-quant that beats it: that file is better and no slower.
+    #[test]
+    fn never_chooses_a_file_that_a_no_larger_file_beats() {
+        // The case must occur in the fixtures, or the check below proves
+        // nothing (files read before formats were recorded have none).
+        let rival = |m: &'static ModelCandidate, v: &QuantVariant| {
+            let better = main_format(v).and_then(beaten_by)?;
+            m.variants.iter().find(|r| {
+                main_format(r) == Some(better) && r.weights.total_bytes <= v.weights.total_bytes
+            })
+        };
+        let cases = all_models()
+            .iter()
+            .filter(|(_, m)| m.variants.iter().any(|v| rival(m, v).is_some()))
+            .count();
+        assert!(cases >= 5, "only {cases} fixtures have the case");
+
+        let priorities = [
+            QualityPriority::Auto,
+            QualityPriority::MaxQuality,
+            QualityPriority::Balanced,
+            QualityPriority::MaxSpeed,
+        ];
+        for (scenario, hw, prefs, base) in scenarios() {
+            for (name, m) in all_models() {
+                for priority in priorities {
+                    for context in CONTEXTS {
+                        let prefs = with(priority, context, prefs.clone());
+                        let Ok(plan) = solve(&hw, m, &prefs, &base) else {
+                            continue;
+                        };
+                        if let Some(r) = rival(m, variant(m, &plan.quant)) {
+                            panic!(
+                                "{name} on {scenario} ({priority:?}, {context}): chose {} although {} is no larger and better",
+                                plan.quant, r.label
+                            );
                         }
                     }
                 }
@@ -2847,7 +2946,7 @@ mod tests {
             .iter()
             .find(|o| o.label == plan.quant)
             .unwrap_or_else(|| panic!("{ctx}: {} does not fit on its own", plan.quant));
-        let in_range = |o: &QuantOption| (AUTO_MIN_BPW..=AUTO_MAX_BPW).contains(&o.bpw);
+        let in_range = |o: &QuantOption| (AUTO_MIN_BPW..=AUTO_MAX_BPW).contains(&o.quality);
         let on_gpu = |o: &QuantOption| !has_gpu || o.on_gpu;
         let reaches = |o: &QuantOption| o.tps.is_none_or(|t| t >= floor);
         let heavier = |o: &QuantOption| o.score() > chosen.score() + 1e-9;
@@ -2863,8 +2962,12 @@ mod tests {
             assert!(note.contains("--quant "), "{ctx}: {note}");
         }
         // Never below 4 bits while a quant of 4 bits or more fits.
-        if opts.iter().any(|o| o.bpw >= AUTO_MIN_BPW) {
-            assert!(chosen.bpw >= AUTO_MIN_BPW, "{ctx}: chose {}", chosen.label);
+        if opts.iter().any(|o| o.quality >= AUTO_MIN_BPW) {
+            assert!(
+                chosen.quality >= AUTO_MIN_BPW,
+                "{ctx}: chose {}",
+                chosen.label
+            );
         }
         // From 4 bits up to the Q6 class whenever such a quant fits.
         if !opts.iter().any(in_range) {
@@ -2969,7 +3072,7 @@ mod tests {
                     let prefs = with(priority, 32_768, base_prefs.clone());
                     let ctx = format!("{name} {priority:?} on {scenario}");
                     let opts = options(&hw, m, &prefs, &base);
-                    let tier_of = |o: &QuantOption| QualityTier::for_bits_per_weight(o.bpw);
+                    let tier_of = |o: &QuantOption| QualityTier::for_bits_per_weight(o.quality);
                     // The first allowed tier that has a fitting quant.
                     let Some(&tier) = priority
                         .tiers()
@@ -2992,11 +3095,15 @@ mod tests {
                         _ => in_tier,
                     };
                     let best = pool.iter().map(|o| o.score()).fold(0.0, f64::max);
+                    let chosen = opts
+                        .iter()
+                        .find(|o| o.label == plan.quant)
+                        .expect("the chosen quant fits alone");
                     assert!(
-                        (plan.bits_per_weight.min(MAX_USEFUL_BPW) - best).abs() < 1e-9,
-                        "{ctx}: chose {} at {:.2} bits, {best:.2} fits",
+                        (chosen.score() - best).abs() < 1e-9,
+                        "{ctx}: chose {} at {:.2} bits of quality, {best:.2} fits",
                         plan.quant,
-                        plan.bits_per_weight
+                        chosen.quality
                     );
                 }
             }

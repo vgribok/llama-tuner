@@ -390,32 +390,45 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind((HOST, 0))?.local_addr()?.port())
 }
 
-/// Why a request failed: one line, then the end of the server's log.
-/// Progress output shows only the first line, so it carries the server's
-/// own message and the log's error line that names memory, if there is
-/// one. For example, when macOS cannot supply the memory a plan needs,
-/// Metal fails mid-request with `Insufficient Memory`, and the server
-/// answers only "Compute error.".
-fn request_failure(status: u16, body: &str, tail: &str) -> String {
-    let message = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| body.trim().to_owned());
+/// Why a request failed, from what the server answered (`what`, such as
+/// `HTTP 500: Compute error.`) and its whole log. The first line of the
+/// error is what progress output shows, so it also carries the log's error
+/// line that names memory, if there is one: when macOS cannot supply the
+/// memory a plan needs, Metal fails mid-request with `Insufficient Memory`,
+/// and the server answers only "Compute error.".
+fn request_error(what: &str, log: &str) -> RequestError {
     // llama.cpp's log lines read `<time> <level> <text>`; `E` is an error.
-    let cause = tail.lines().find_map(|line| {
+    let cause = log.lines().find_map(|line| {
         let mut parts = line.splitn(3, ' ');
         let (_time, level, text) = (parts.next()?, parts.next()?, parts.next()?);
         let lower = text.to_ascii_lowercase();
         (level == "E" && (lower.contains("memory") || lower.contains("alloc"))).then(|| text.trim())
     });
-    let mut first = format!("test generation failed: HTTP {status}");
-    if !message.is_empty() {
-        first.push_str(&format!(": {message}"));
-    }
+    let mut message = format!("test generation failed: {what}");
     if let Some(cause) = cause {
-        first.push_str(&format!(" ({cause})"));
+        message.push_str(&format!(" ({cause})"));
     }
-    format!("{first}\n{tail}")
+    let lines: Vec<&str> = log.lines().collect();
+    RequestError {
+        message,
+        tail: lines[lines.len().saturating_sub(15)..].join("\n"),
+        failure: diagnose(log),
+    }
+}
+
+/// `HTTP 500: Compute error.`: the status and llama-server's own message
+/// (tools/server/server-common.cpp, `format_error_response`), or the body
+/// as it is when it is not that JSON.
+fn http_failure(status: u16, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| body.trim().to_owned());
+    if message.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {message}")
+    }
 }
 
 fn log_tail(path: &Path, lines: usize) -> String {
@@ -426,27 +439,35 @@ fn log_tail(path: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-/// What a server's log says about why the model did not load.
+/// What a server's log says about why it failed, while loading the model
+/// or while answering a request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LoadFailure {
+pub struct ServerFailure {
     /// llama.cpp's name of a device that ran out of memory (`CUDA1`,
     /// `Vulkan0`, `MTL0`, ...) and the bytes it could not allocate.
     pub out_of_memory: Option<(String, u64)>,
+    /// Memory ran out somewhere, with or without a device and size: Metal's
+    /// `Insufficient Memory` names neither.
+    pub memory: bool,
     /// The MTP draft context could not be created.
     pub draft_context: bool,
 }
 
-/// Reads a server log for the causes [`LoadFailure`] names. ggml's graph
+/// Reads a server log for the causes [`ServerFailure`] names. ggml's graph
 /// allocator reports any backend's failure as `failed to allocate <device>
 /// buffer of size <bytes>` (ggml-alloc.c); CUDA also reports `allocating
 /// <MiB> MiB on device <n>: cudaMalloc failed`, which covers allocations
 /// outside the graph allocator, such as the cache.
-pub fn diagnose(log: &str) -> LoadFailure {
-    let mut failure = LoadFailure::default();
+pub fn diagnose(log: &str) -> ServerFailure {
+    let mut failure = ServerFailure::default();
     let mut from_cuda = None;
     for line in log.lines() {
         if line.contains("failed to create MTP context") {
             failure.draft_context = true;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("out of memory") || lower.contains("insufficient memory") {
+            failure.memory = true;
         }
         if let Some(rest) = line.split("failed to allocate ").nth(1)
             && let Some((device, size)) = rest.split_once(" buffer of size ")
@@ -467,6 +488,7 @@ pub fn diagnose(log: &str) -> LoadFailure {
     if failure.out_of_memory.is_none() {
         failure.out_of_memory = from_cuda;
     }
+    failure.memory |= failure.out_of_memory.is_some();
     failure
 }
 
@@ -477,7 +499,113 @@ pub struct LoadError {
     pub status: String,
     /// The end of the server's log.
     pub tail: String,
-    pub failure: LoadFailure,
+    pub failure: ServerFailure,
+}
+
+/// The model loaded, but a request failed: the server answered with an
+/// error, or stopped answering. `Clone` so a trial can hand it on.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}\n{tail}")]
+pub struct RequestError {
+    /// One line: what the server answered, and the log's cause if it names one.
+    pub message: String,
+    /// The end of the server's log.
+    pub tail: String,
+    pub failure: ServerFailure,
+}
+
+/// The failure behind `err`, if a server failed while loading or answering.
+/// `downcast_ref` looks inside the `anyhow::Error`, through any context
+/// added on the way, for the typed errors [`TestServer`] returns.
+pub fn server_failure(err: &anyhow::Error) -> Option<&ServerFailure> {
+    err.downcast_ref::<LoadError>()
+        .map(|e| &e.failure)
+        .or_else(|| err.downcast_ref::<RequestError>().map(|e| &e.failure))
+}
+
+/// How many times a failed run asks llama.cpp's fitter for a new placement.
+pub const MAX_REFITS: usize = 2;
+
+/// A change to the plan after a server failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remedy {
+    /// Keep `mib` more free on the plan's GPU `gpu` and ask llama.cpp's
+    /// fitter for a placement again (some weights move to other devices).
+    Margin { gpu: usize, mib: u64 },
+    /// Turn MTP drafting off. The main context is created before the draft
+    /// context, so the model itself loads without it.
+    DraftOff,
+}
+
+/// What to change after `failure`, in order of what it costs; `None` if
+/// nothing would help. A GPU that ran out of memory needed more than
+/// llama.cpp's own estimate, so it keeps that much more free (at most
+/// [`MAX_REFITS`] times). Then, if the MTP draft context is what did not
+/// fit, drafting goes.
+pub fn remedy(plan: &LaunchPlan, failure: &ServerFailure, refits: usize) -> Option<Remedy> {
+    if let Some((device, bytes)) = &failure.out_of_memory
+        && refits < MAX_REFITS
+        && let Some(gpu) = plan
+            .memory
+            .devices
+            .iter()
+            .position(|d| d.backend_device.as_deref() == Some(device.as_str()))
+        && gpu < plan.fit_target_mib.len()
+    {
+        return Some(Remedy::Margin {
+            gpu,
+            mib: bytes.div_ceil(MIB),
+        });
+    }
+    (failure.draft_context && plan.mtp).then_some(Remedy::DraftOff)
+}
+
+/// Runs `attempt` (trials or a live check) with `plan`. If a server fails,
+/// changes the plan the way its log points to ([`remedy`]) and tries again,
+/// until it runs or nothing is left to change. `fit` is llama.cpp's fitter
+/// ([`fit_placement`]); `report` says what changed. Both are parameters so
+/// tests can stand in for llama.cpp.
+pub fn with_recovery<T>(
+    plan: &mut LaunchPlan,
+    mut fit: impl FnMut(&LaunchPlan) -> Result<FitArgs>,
+    mut attempt: impl FnMut(&LaunchPlan) -> Result<T>,
+    report: &mut dyn FnMut(&str),
+) -> Result<T> {
+    let mut refits = 0;
+    loop {
+        let err = match attempt(plan) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        let Some(change) = server_failure(&err).and_then(|f| remedy(plan, f, refits)) else {
+            return Err(err);
+        };
+        match change {
+            Remedy::Margin { gpu, mib } => {
+                refits += 1;
+                plan.fit_target_mib[gpu] += mib;
+                let d = &plan.memory.devices[gpu];
+                let what = format!(
+                    "{} ({}) ran out of memory: llama.cpp needed {mib} MiB more there than it estimated. Trying llama.cpp's placement with that much more kept free there…",
+                    d.backend_device.as_deref().unwrap_or("A GPU"),
+                    d.name
+                );
+                let placement = fit(plan)?;
+                adopt(plan, placement);
+                report(&what);
+            }
+            Remedy::DraftOff => {
+                plan.mtp = false;
+                plan.notes.push(
+                    "MTP drafting is off: its draft context did not fit in memory beside the model."
+                        .into(),
+                );
+                report(
+                    "The MTP draft context does not fit beside the model, so drafting is off; trying again without it…",
+                );
+            }
+        }
+    }
 }
 
 /// A `llama-server` started for a check or a trial: the launcher's command
@@ -584,15 +712,18 @@ impl TestServer {
                 "cache_prompt": false,
                 "temperature": 0.0,
             }))
-            .send()
-            .context("sending a test prompt")?;
+            .send();
+        let log = || std::fs::read_to_string(&self.log).unwrap_or_default();
+        // A server that stops answering mid-request has usually crashed
+        // (CUDA aborts on an out-of-memory error), so its log says why.
+        let response = match response {
+            Ok(r) => r,
+            Err(err) => return Err(request_error(&format!("no answer ({err})"), &log()).into()),
+        };
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
-            bail!(
-                "{}",
-                request_failure(status, &body, &log_tail(&self.log, 15))
-            );
+            return Err(request_error(&http_failure(status, &body), &log()).into());
         }
         let t = response
             .json::<Completion>()
@@ -688,9 +819,9 @@ mod tests {
         assert!(single.tensor_overrides.is_empty());
     }
 
-    #[test]
-    fn flags_devices_over_budget() {
-        let plan_memory = MemoryEstimate {
+    /// The Profile B desktop: an RTX 3090 Ti and an RTX 5060 Ti.
+    fn two_gpus() -> MemoryEstimate {
+        MemoryEstimate {
             devices: vec![
                 DeviceEstimate {
                     name: "RTX 3090 Ti".into(),
@@ -709,9 +840,13 @@ mod tests {
             ],
             host_usable_bytes: 160 * GIB,
             ..MemoryEstimate::default()
-        };
+        }
+    }
+
+    #[test]
+    fn flags_devices_over_budget() {
         let plan = LaunchPlan {
-            memory: plan_memory,
+            memory: two_gpus(),
             ..crate::emitter::tests_support::plan()
         };
         let uses =
@@ -739,10 +874,122 @@ mod tests {
         let f = diagnose("allocating 512.00 MiB on device 0: cudaMalloc failed: out of memory");
         assert_eq!(f.out_of_memory, Some(("CUDA0".to_owned(), 512 * MIB)));
         assert!(!f.draft_context);
+        assert!(f.memory);
         assert_eq!(
             diagnose("srv  server_run_i: model loaded"),
-            LoadFailure::default()
+            ServerFailure::default()
         );
+    }
+
+    /// The desktop's Qwen4 load failure, as llama-server b12977 logged it.
+    const QWEN4_DESKTOP_LOG: &str = "\
+0.10.419.272 I common_speculative_init_result: creating MTP draft context against the target model
+0.10.927.303 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1879.35 MiB on device 1: cudaMalloc failed: out of memory
+0.10.927.315 E ggml_gallocr_reserve_n_impl: failed to allocate CUDA1 buffer of size 1970638208
+0.10.927.325 E graph_reserve: failed to allocate compute buffers
+0.10.933.756 E llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers
+0.10.933.762 E common_speculative_init_result: failed to create MTP context
+0.10.933.771 E srv    load_model: failed to create MTP context
+0.10.934.524 E srv  server_run_i: exiting due to model loading error";
+
+    fn load_error(log: &str) -> anyhow::Error {
+        LoadError {
+            status: "exit code: 1".into(),
+            tail: log.into(),
+            failure: diagnose(log),
+        }
+        .into()
+    }
+
+    /// A GPU that ran out of memory keeps that much more free, and the
+    /// fitter places the model again, at most twice; then MTP drafting goes.
+    /// Each step must change the plan the way the log points to.
+    #[test]
+    fn a_failed_load_degrades_before_it_fails() {
+        let mut plan = LaunchPlan {
+            memory: two_gpus(),
+            mtp: true,
+            fit_target_mib: vec![1024, 1024],
+            ..crate::emitter::tests_support::plan()
+        };
+        let short = 1_970_638_208_u64.div_ceil(MIB);
+        let mut margins_asked = Vec::new();
+        let mut attempts = 0;
+        let mut reports = Vec::new();
+        let result = with_recovery(
+            &mut plan,
+            |p| {
+                margins_asked.push(p.fit_target_mib.clone());
+                Ok(FitArgs {
+                    context_tokens: p.context_tokens,
+                    gpu_layers: 30 - margins_asked.len() as u32,
+                    tensor_split: Some(vec![20, 10]),
+                    tensor_overrides: Vec::new(),
+                })
+            },
+            |p| {
+                attempts += 1;
+                // Fails the same way until drafting is off.
+                if p.mtp {
+                    Err(load_error(QWEN4_DESKTOP_LOG))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            &mut |m| reports.push(m.to_owned()),
+        );
+        assert_eq!(result.unwrap(), 4);
+        // CUDA1 is the plan's second GPU; only its margin grows.
+        assert_eq!(
+            margins_asked,
+            vec![vec![1024, 1024 + short], vec![1024, 1024 + 2 * short]]
+        );
+        assert_eq!(plan.gpu_layers, 28, "the second placement was adopted");
+        assert!(!plan.mtp);
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        assert!(reports[0].starts_with("CUDA1 (RTX 5060 Ti) ran out of memory"));
+        assert!(plan.notes.iter().any(|n| n.contains("MTP drafting is off")));
+    }
+
+    /// Nothing in the plan would help: the error comes back as it was, so
+    /// the caller can still tell a failed request from a failed load.
+    #[test]
+    fn a_failure_with_no_remedy_is_returned_unchanged() {
+        let mut plan = LaunchPlan {
+            memory: two_gpus(),
+            fit_target_mib: vec![1024, 1024],
+            ..crate::emitter::tests_support::plan()
+        };
+        let metal = "0.14.851.228 E error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)";
+        let mut attempts = 0;
+        let err = with_recovery(
+            &mut plan,
+            |_| panic!("no placement can help"),
+            |_| -> Result<()> {
+                attempts += 1;
+                Err(request_error("HTTP 500: Compute error.", metal).into())
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        let request = err.downcast_ref::<RequestError>().expect("a request error");
+        assert!(request.failure.memory);
+        assert_eq!(request.failure.out_of_memory, None);
+        // An error that is no server failure is not retried either.
+        let mut attempts = 0;
+        let err = with_recovery(
+            &mut plan,
+            |_| panic!("not a server failure"),
+            |_| -> Result<()> {
+                attempts += 1;
+                anyhow::bail!("llama-server did not finish loading within 900 s")
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(server_failure(&err).is_none());
     }
 
     fn qwen4() -> ModelMetadata {
@@ -768,18 +1015,29 @@ mod tests {
 0.15.891.705 E srv    send_error: task id = 0, error: Compute error.";
         // tools/server/server-common.cpp, format_error_response.
         let body = r#"{"error":{"code":500,"message":"Compute error.","type":"server_error"}}"#;
-        let text = request_failure(500, body, tail);
-        let first = text.lines().next().unwrap();
-        assert!(first.contains("HTTP 500: Compute error."), "{first}");
-        assert!(first.contains("Insufficient Memory"), "{first}");
-        assert!(!first.contains("removing memory module"), "{first}");
+        let e = request_error(&http_failure(500, body), tail);
+        assert!(
+            e.message.contains("HTTP 500: Compute error."),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("Insufficient Memory"), "{}", e.message);
+        assert!(
+            !e.message.contains("removing memory module"),
+            "{}",
+            e.message
+        );
+        assert!(e.failure.memory);
+        let text = e.to_string();
+        assert_eq!(text.lines().next(), Some(e.message.as_str()));
         assert!(text.ends_with(tail));
         // No JSON and no matching log line: the status and the body alone.
-        let first = request_failure(503, "Loading model", "0.1 I srv ready");
         assert_eq!(
-            first.lines().next(),
-            Some("test generation failed: HTTP 503: Loading model")
+            http_failure(503, "Loading model"),
+            "HTTP 503: Loading model"
         );
+        let e = request_error(&http_failure(503, ""), "0.1 I srv ready");
+        assert_eq!(e.message, "test generation failed: HTTP 503");
     }
 
     #[test]

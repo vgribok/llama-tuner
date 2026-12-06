@@ -63,7 +63,7 @@ The menu uses `inquire`. Press Enter to accept a default.
    * A GPU that drives monitors keeps free the larger of an allowance (*Aggressive* 1 GiB, *Balanced* 4 GiB, *Light* 50% of the GPU) and its current use plus 1–2 GiB of room to grow. `--display-reserve <GiB>` replaces the allowance.
    * Other GPUs keep their current use plus 1 GiB.
    * Apple Silicon's unified memory is one pool, counted once and capped by Metal's working-set limit.
-3. **Quality vs. Speed Priority (`--priority`)**, by bits per weight in the repeating blocks, never by file name:
+3. **Quality vs. Speed Priority (`--priority`)**, by bits per weight in the repeating blocks, never by file name. Formats that store more bits than they turn into quality count at what they are worth: Q4_1 and Q5_1 at most at the 4.5 and 5.5 bits of Q4_K and Q5_K, which beat them while no larger in llama.cpp's own table (AGENTS.md, *Quant tiers*). So no plan chooses a file that a no larger file in the same repository beats. Speed and memory use the bytes stored.
    * *Auto* (default): the heaviest quant from 4.0 bits up to the Q6 class (≤ 7.0) that fits in GPU memory and is predicted to reach the workload's speed floor; then the heaviest quant less than 20% slower than that choice (AGENTS.md, *Auto*).
    * *Max Quality*: 5.25 bits and up (Q5–Q8), the best that fits.
    * *Balanced*: 4.0 to 5.25 bits (Q4, IQ4).
@@ -110,7 +110,7 @@ The menu uses `inquire`. Press Enter to accept a default.
    * Run `llama-server` on 127.0.0.1 with the plan. Then run it again with one setting changed at a time: cache type, micro-batch, threads (when the CPU does work), MTP draft length or off, and llama.cpp's fitter placement (when part of the model is in system RAM). Check each candidate against llama.cpp's estimate first.
    * Size each request by time: about 2.5 s of prefill and 5 s of generation, never more than four times that. Run the plan before and after every candidate. Keep a setting only if two valid comparisons find it faster.
    * If the plan's first run generates under half the speed floor, try no candidates, and say what would reach the floor.
-   * Degrade before failing. If a server fails to load because a GPU ran out of memory, grow that GPU's margin and refit (at most twice). If the MTP draft context still does not fit, turn drafting off.
+   * Degrade before failing. If a server fails, while loading or answering, because a GPU ran out of memory, grow that GPU's margin and refit (at most twice). If the MTP draft context still does not fit, turn drafting off. If the model loads but its requests still fail, write the launcher with the planned settings and say why they were not measured. Only a model that does not load at all ends the tune.
    * On mains power, keep the machine awake for the whole tune. Discard runs the computer slept through.
    * Never vary the quant or the context here.
    * `--skip-trials` runs the plan once, to check it loads. `--skip-live-check` starts no server.

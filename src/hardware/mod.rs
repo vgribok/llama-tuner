@@ -272,6 +272,15 @@ pub struct HardwareProfile {
     pub notes: Vec<String>,
 }
 
+/// RAM available now, as the OS reports it; `None` if it cannot be read.
+/// Other apps take and give back memory while the tuner runs, so a failure
+/// late in a run is better explained with a fresh reading than the probe's.
+pub fn available_memory_bytes() -> Option<u64> {
+    let mut sys = System::new().ok()?;
+    sys.refresh_memory();
+    Some(sys.available_memory())
+}
+
 /// Probes the current machine.
 ///
 /// Only failing to read the portable baseline is an error. Platform probes

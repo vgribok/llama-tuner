@@ -14,7 +14,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use llama_tuner::emitter::{self, LaunchSpec, Shell, Workload};
 use llama_tuner::gguf::reader::{GgufModel, read_model};
 use llama_tuner::gguf::{ModelMetadata, WeightBreakdown};
-use llama_tuner::hardware::{self, GIB, HardwareProfile, MIB, fmt_gib};
+use llama_tuner::hardware::{self, GIB, HardwareProfile, fmt_gib};
 use llama_tuner::presets::{self, PRESETS};
 use llama_tuner::solver::{
     self, BaseFlags, ContextGoal, Headroom, LaunchPlan, ModelCandidate, Preferences,
@@ -92,6 +92,10 @@ enum Command {
         /// just `--quant`), or the local file. Test fixtures are made this way.
         #[arg(long, conflicts_with = "raw")]
         json: bool,
+        /// The repository's branch or commit for `--hf`, such as the commit a
+        /// test fixture records, so it can be read again exactly.
+        #[arg(long, requires = "hf", default_value = "main")]
+        revision: String,
     },
     /// Install the official llama.cpp build for this machine and list its devices.
     Bootstrap(BuildArgs),
@@ -213,6 +217,7 @@ fn main() -> Result<()> {
             quant,
             raw,
             json,
+            revision,
         } => match (path, hf) {
             // The guard only reads `json`; the tuple is matched again inside.
             (path, hf) if json => {
@@ -222,7 +227,7 @@ fn main() -> Result<()> {
                     (None, None) => unreachable!("clap requires one of them"),
                 };
                 let client = download::client()?;
-                let target = load_target(&client, &source, quant.as_deref())?;
+                let target = load_target(&client, &source, quant.as_deref(), &revision)?;
                 let origin = match &target.hub {
                     Some((repo, _)) => format!("{}@{}", repo.id, repo.commit),
                     None => target.candidate.name.clone(),
@@ -237,7 +242,7 @@ fn main() -> Result<()> {
                 let model = read_model(&path)?;
                 inspect(&model, &path, raw)?;
             }
-            (None, Some(repo)) => inspect_remote(&repo, quant.as_deref(), raw)?,
+            (None, Some(repo)) => inspect_remote(&repo, quant.as_deref(), raw, &revision)?,
             (None, None) => unreachable!("clap requires one of them"),
         },
         Command::Bootstrap(build) => {
@@ -280,12 +285,12 @@ fn main() -> Result<()> {
 }
 
 /// Lists a repository's GGUF files, then inspects one quant from its header.
-fn inspect_remote(repo_id: &str, quant: Option<&str>, raw: bool) -> Result<()> {
+fn inspect_remote(repo_id: &str, quant: Option<&str>, raw: bool, revision: &str) -> Result<()> {
     use llama_tuner::{download, hardware::fmt_gib, hf};
 
     let client = download::client()?;
     let token = hf::token();
-    let repo = hf::fetch_repo(&client, repo_id, "main", token.as_deref())?;
+    let repo = hf::fetch_repo(&client, repo_id, revision, token.as_deref())?;
     let ggufs = hf::classify(&repo);
     println!("{} @ {}", repo.id, &repo.commit[..12]);
     for q in &ggufs.quants {
@@ -412,10 +417,14 @@ fn inspect(
     let sampling = gguf::recommended_sampling(&model.header);
     println!("  Sampling      {}", describe_sampling(&sampling));
     let label = gguf::quant_label_from_path(path).unwrap_or_else(|| "unknown quant".into());
-    println!(
-        "  Quant         {label}, {:.2} bits per weight in the blocks",
-        w.block_bits_per_weight()
-    );
+    let (stored, quality) = (w.block_bits_per_weight(), w.quality_bits_per_weight());
+    // Q4_1 and Q5_1 store bits they do not turn into quality (gguf/mod.rs).
+    let worth = if stored - quality > 0.005 {
+        format!(", ranked as {quality:.2} for quality")
+    } else {
+        String::new()
+    };
+    println!("  Quant         {label}, {stored:.2} bits per weight in the blocks{worth}");
     println!(
         "  Per token     generating reads {:.2} GB, so speed is at most memory bandwidth ÷ that",
         solver::bytes_per_token(&meta, &w) as f64 / 1e9
@@ -812,7 +821,13 @@ fn model_metadata(model: &GgufModel) -> Result<(ModelMetadata, WeightBreakdown)>
     Ok((meta, weights))
 }
 
-fn load_target(client: &Client, source: &Source, only_quant: Option<&str>) -> Result<Target> {
+/// `revision` is the Hub branch or commit to read (`main` but for fixtures).
+fn load_target(
+    client: &Client,
+    source: &Source,
+    only_quant: Option<&str>,
+    revision: &str,
+) -> Result<Target> {
     match source {
         Source::Local(path) => {
             let model = read_model(path)?;
@@ -838,7 +853,7 @@ fn load_target(client: &Client, source: &Source, only_quant: Option<&str>) -> Re
         }
         Source::Hub(id) => {
             let token = hf::token();
-            let repo = hf::fetch_repo(client, id, "main", token.as_deref())?;
+            let repo = hf::fetch_repo(client, id, revision, token.as_deref())?;
             let ggufs = hf::classify(&repo);
             let has_q8 = ggufs
                 .quants
@@ -1360,6 +1375,7 @@ fn plan_only(model: &str, knobs: &Knobs) -> Result<()> {
         &session.client,
         &parse_source(model)?,
         knobs.quant.as_deref(),
+        "main",
     )?;
     let choices = choose_knobs(&session, knobs, &target)?;
     let plan = solve(
@@ -1411,7 +1427,7 @@ fn tune(
             println!("{err:#}\nChoose another model.");
             Ok(())
         };
-        let target = match load_target(&session.client, &source, knobs.quant.as_deref()) {
+        let target = match load_target(&session.client, &source, knobs.quant.as_deref(), "main") {
             Ok(target) => target,
             Err(err) => {
                 back_to_menu(err)?;
@@ -1551,77 +1567,88 @@ fn tune(
     let log_dir = session.root.join("logs");
     let timeout = Duration::from_secs(900);
     let fit_exe = install.binary("llama-fit-params");
-    let mut live = None;
-    if runs.trials {
-        println!("\nStep 5: measure settings with the real model");
-        println!(
-            "  Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes."
-        );
-        let outcome = load_with_recovery(&mut plan, &fit_exe, &model_path, meta, |plan| {
-            let template = parts.spec(plan);
-            let setup = trial::Setup {
-                template: &template,
-                fit_exe: &fit_exe,
-                model: &model_path,
-                log_dir: &log_dir,
-                load_timeout: timeout,
-                floor_tps: choices.prefs.speed_floor_tps,
-            };
-            trial::run(&setup, plan, &session.hw, meta, &mut print_trial)
-        });
-        match outcome {
-            Ok(report) => {
-                for note in &report.summary {
-                    println!("  {note}");
-                }
-                let t = &report.measured.timed;
-                live = Some(validate::LiveResult {
-                    load_seconds: report.measured.load_seconds,
-                    prompt_tokens: t.prompt_tokens,
-                    prompt_per_second: t.prompt_per_second,
-                    generated_tokens: t.generated_tokens,
-                    generated_per_second: t.generated_per_second,
-                    draft: t.draft,
-                });
-                plan = report.plan;
-            }
-            Err(err) if !fitted => {
-                println!("  {err:#}");
-                println!("  Asking llama.cpp's fitter for a placement instead…");
-                let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
-                validate::adopt(&mut plan, fit);
-                let log = log_dir.join("live-check.log");
-                live = Some(load_with_recovery(
-                    &mut plan,
-                    &fit_exe,
-                    &model_path,
-                    meta,
-                    |plan| validate::live_check(&parts.spec(plan), &log, timeout),
-                )?);
-            }
-            Err(err) => return Err(err),
-        }
-    } else if runs.live_check {
+    // Step 5, or a single live run. A closure, so that one place below
+    // decides what a failure means.
+    let mut measure = || -> Result<Option<validate::LiveResult>> {
+        // A request that failed after the model loaded is not a placement
+        // problem (a GPU short of memory was already handled by recovery),
+        // so llama.cpp's fitter would not help it.
+        let refit =
+            |err: &anyhow::Error| !fitted && err.downcast_ref::<validate::RequestError>().is_none();
         let log = log_dir.join("live-check.log");
         let check = |plan: &LaunchPlan| validate::live_check(&parts.spec(plan), &log, timeout);
-        match load_with_recovery(&mut plan, &fit_exe, &model_path, meta, check) {
-            Ok(result) => live = Some(result),
-            Err(err) if !fitted => {
-                println!("The planned placement did not run: {err:#}");
-                println!("Asking llama.cpp's fitter for a placement instead…");
-                let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
-                validate::adopt(&mut plan, fit);
-                live = Some(load_with_recovery(
-                    &mut plan,
-                    &fit_exe,
-                    &model_path,
-                    meta,
-                    check,
-                )?);
+        if runs.trials {
+            println!("\nStep 5: measure settings with the real model");
+            println!(
+                "  Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes."
+            );
+            let outcome = load_with_recovery(&mut plan, &fit_exe, &model_path, meta, |plan| {
+                let template = parts.spec(plan);
+                let setup = trial::Setup {
+                    template: &template,
+                    fit_exe: &fit_exe,
+                    model: &model_path,
+                    log_dir: &log_dir,
+                    load_timeout: timeout,
+                    floor_tps: choices.prefs.speed_floor_tps,
+                };
+                trial::run(&setup, plan, &session.hw, meta, &mut print_trial)
+            });
+            match outcome {
+                Ok(report) => {
+                    for note in &report.summary {
+                        println!("  {note}");
+                    }
+                    let t = &report.measured.timed;
+                    let live = validate::LiveResult {
+                        load_seconds: report.measured.load_seconds,
+                        prompt_tokens: t.prompt_tokens,
+                        prompt_per_second: t.prompt_per_second,
+                        generated_tokens: t.generated_tokens,
+                        generated_per_second: t.generated_per_second,
+                        draft: t.draft,
+                    };
+                    plan = report.plan;
+                    Ok(Some(live))
+                }
+                Err(err) if refit(&err) => {
+                    println!("  {err:#}");
+                    println!("  Asking llama.cpp's fitter for a placement instead…");
+                    let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
+                    validate::adopt(&mut plan, fit);
+                    load_with_recovery(&mut plan, &fit_exe, &model_path, meta, check).map(Some)
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => return Err(err),
+        } else if runs.live_check {
+            match load_with_recovery(&mut plan, &fit_exe, &model_path, meta, check) {
+                Ok(result) => Ok(Some(result)),
+                Err(err) if refit(&err) => {
+                    println!("The planned placement did not run: {err:#}");
+                    println!("Asking llama.cpp's fitter for a placement instead…");
+                    let fit = validate::fit_placement(&fit_exe, &plan, &model_path, meta)?;
+                    validate::adopt(&mut plan, fit);
+                    load_with_recovery(&mut plan, &fit_exe, &model_path, meta, check).map(Some)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(None)
         }
-    }
+    };
+    let live = match measure() {
+        Ok(live) => live,
+        // The model loaded but its requests failed: degrade to the planned
+        // settings, which llama.cpp's estimate accepted, rather than end
+        // without a launcher. A model that does not load at all still fails.
+        Err(err) => match err.downcast_ref::<validate::RequestError>() {
+            Some(request) => {
+                unmeasured(request, &mut plan, &session.hw, &log_dir);
+                None
+            }
+            None => return Err(err),
+        },
+    };
     let spec = parts.spec(&plan);
     if let Some(r) = &live {
         println!(
@@ -1665,6 +1692,50 @@ fn tune(
     Ok(())
 }
 
+/// Says why step 5 could not measure the settings, and notes it in the
+/// plan (the launcher's header carries the plan's notes). The model loaded,
+/// so the launcher keeps the settings llama.cpp's estimate accepted.
+fn unmeasured(
+    err: &validate::RequestError,
+    plan: &mut LaunchPlan,
+    hw: &HardwareProfile,
+    log_dir: &Path,
+) {
+    println!("  The settings could not be measured: {}", err.message);
+    // RAM is what other apps compete for; with unified memory (Apple
+    // Silicon) the GPU's share is RAM too.
+    let unified = hw.gpus.iter().any(|g| g.unified_memory);
+    let ram = (unified || plan.memory.devices.is_empty())
+        .then(hardware::available_memory_bytes)
+        .flatten()
+        .map(|free| {
+            format!(
+                " {} of RAM is free now, and the plan needs about {}.",
+                fmt_gib(free),
+                fmt_gib(plan.memory.ram_needed_bytes(unified))
+            )
+        })
+        .unwrap_or_default();
+    let why = if err.failure.memory {
+        format!(
+            "The server ran out of memory while answering.{ram} Close other apps (virtual machines take the most) and run `tune` again to measure these settings."
+        )
+    } else {
+        format!(
+            "The server logs are in {}; running `tune` again will measure these settings.",
+            log_dir.display()
+        )
+    };
+    println!("  {why}");
+    println!(
+        "  The launcher uses the planned settings anyway: the model loaded, and llama.cpp's estimate says they fit."
+    );
+    plan.notes.push(format!(
+        "Not measured: the model loaded, but its test requests failed ({}). {why}",
+        err.message.trim_start_matches("test generation failed: ")
+    ));
+}
+
 /// Which `llama-server` runs `tune` makes.
 #[derive(Clone, Copy)]
 struct Runs {
@@ -1705,81 +1776,21 @@ fn keep_slow_model(session: &Session, plan: &LaunchPlan) -> Result<bool> {
     )
 }
 
-/// Runs `attempt` (a trial run or a live check) with `plan`, and if the
-/// server fails to load, changes the plan the way its log points to and
-/// tries again ([`recover`]), until it loads or nothing is left to change.
+/// Runs `attempt` (trials or a live check) with `plan`, changing the plan
+/// the way a failed server's log points to ([`validate::with_recovery`]).
 fn load_with_recovery<T>(
     plan: &mut LaunchPlan,
     fit_exe: &Path,
     model: &Path,
     meta: &ModelMetadata,
-    mut attempt: impl FnMut(&LaunchPlan) -> Result<T>,
+    attempt: impl FnMut(&LaunchPlan) -> Result<T>,
 ) -> Result<T> {
-    let mut refits = 0;
-    loop {
-        let err = match attempt(plan) {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-        // `downcast_ref` looks inside the `anyhow::Error` for the typed error
-        // `TestServer::start` returns when the server exits while loading.
-        let Some(load) = err.downcast_ref::<validate::LoadError>() else {
-            return Err(err);
-        };
-        match recover(plan, &load.failure, fit_exe, model, meta, &mut refits)? {
-            Some(change) => println!("  {change}"),
-            None => return Err(err),
-        }
-    }
-}
-
-/// How many times a failed load asks llama.cpp's fitter for a new placement.
-const MAX_REFITS: usize = 2;
-
-/// Changes `plan` after a failed load, and says how; `None` if nothing
-/// would help. Degrades in order of what it costs:
-/// 1. A GPU ran out of memory: llama.cpp needed more there than its own
-///    estimate. Ask the fitter for a placement that leaves that much more
-///    free there (some weights move to the other devices).
-/// 2. The MTP draft context still does not fit: turn drafting off. The main
-///    context was created before it, so the model itself loads.
-fn recover(
-    plan: &mut LaunchPlan,
-    failure: &validate::LoadFailure,
-    fit_exe: &Path,
-    model: &Path,
-    meta: &ModelMetadata,
-    refits: &mut usize,
-) -> Result<Option<String>> {
-    if let Some((device, bytes)) = &failure.out_of_memory
-        && *refits < MAX_REFITS
-        && let Some(i) = plan
-            .memory
-            .devices
-            .iter()
-            .position(|d| d.backend_device.as_deref() == Some(device.as_str()))
-        && let Some(margin) = plan.fit_target_mib.get_mut(i)
-    {
-        *refits += 1;
-        *margin += bytes.div_ceil(MIB);
-        let name = plan.memory.devices[i].name.clone();
-        let fit = validate::fit_placement(fit_exe, plan, model, meta)?;
-        validate::adopt(plan, fit);
-        return Ok(Some(format!(
-            "{device} ({name}) ran out of memory: llama.cpp needed {} MiB more there than it estimated. Trying llama.cpp's placement with that much more kept free there…",
-            bytes.div_ceil(MIB)
-        )));
-    }
-    if failure.draft_context && plan.mtp {
-        plan.mtp = false;
-        plan.notes.push(
-            "MTP drafting is off: its draft context did not fit in memory beside the model.".into(),
-        );
-        return Ok(Some(
-            "The MTP draft context does not fit beside the model, so drafting is off; trying again without it…".into(),
-        ));
-    }
-    Ok(None)
+    validate::with_recovery(
+        plan,
+        |p| validate::fit_placement(fit_exe, p, model, meta),
+        attempt,
+        &mut |change| println!("  {change}"),
+    )
 }
 
 fn print_trial(t: &trial::Trial) {

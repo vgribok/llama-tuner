@@ -47,7 +47,7 @@ Press Enter to accept a default. To skip the questions entirely, name the model 
 llama-tuner unsloth/Llama-3.1-8B-Instruct-GGUF --yes
 ```
 
-At the end it writes a launcher script into the current folder (or the folder given with `--out`). The script is not part of this repository: llama-tuner generates it for your machine, with paths to your llama.cpp build and model. Start the server with it:
+The repository contains no launcher script. Each run of llama-tuner generates one for your machine, with the paths to your llama.cpp build and model. At the end of the run it writes `start-llama-server.sh` (macOS) or `start-llama-server.ps1` (Windows) into the folder you ran it from, or into the folder given with `--out`, and prints the path on a line starting `Wrote`. From that folder, start the server with:
 
 ```sh
 ./start-llama-server.sh          # macOS

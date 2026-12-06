@@ -390,6 +390,34 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind((HOST, 0))?.local_addr()?.port())
 }
 
+/// Why a request failed: one line, then the end of the server's log.
+/// Progress output shows only the first line, so it carries the server's
+/// own message and the log's error line that names memory, if there is
+/// one. For example, when macOS cannot supply the memory a plan needs,
+/// Metal fails mid-request with `Insufficient Memory`, and the server
+/// answers only "Compute error.".
+fn request_failure(status: u16, body: &str, tail: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| body.trim().to_owned());
+    // llama.cpp's log lines read `<time> <level> <text>`; `E` is an error.
+    let cause = tail.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ' ');
+        let (_time, level, text) = (parts.next()?, parts.next()?, parts.next()?);
+        let lower = text.to_ascii_lowercase();
+        (level == "E" && (lower.contains("memory") || lower.contains("alloc"))).then(|| text.trim())
+    });
+    let mut first = format!("test generation failed: HTTP {status}");
+    if !message.is_empty() {
+        first.push_str(&format!(": {message}"));
+    }
+    if let Some(cause) = cause {
+        first.push_str(&format!(" ({cause})"));
+    }
+    format!("{first}\n{tail}")
+}
+
 fn log_tail(path: &Path, lines: usize) -> String {
     let Ok(file) = File::open(path) else {
         return String::new();
@@ -559,10 +587,11 @@ impl TestServer {
             .send()
             .context("sending a test prompt")?;
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().unwrap_or_default();
             bail!(
-                "test generation failed: HTTP {}:\n{}",
-                response.status(),
-                log_tail(&self.log, 15)
+                "{}",
+                request_failure(status, &body, &log_tail(&self.log, 15))
             );
         }
         let t = response
@@ -723,6 +752,34 @@ mod tests {
         .ok()
         .and_then(|v| serde_json::from_value(v["candidate"]["metadata"].clone()).ok())
         .expect("fixture metadata")
+    }
+
+    /// A request that fails says why on its first line, which is all the
+    /// trial's progress line shows. The log is llama-server b12977's on an
+    /// M2 Max that had less free memory than the plan needed.
+    #[test]
+    fn a_failed_request_names_its_cause_on_the_first_line() {
+        let tail = "\
+0.08.578.726 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.14.851.221 E ggml_metal_synchronize: error: command buffer 0 failed with status 5
+0.14.851.228 E error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+0.15.891.690 E process_ubatch: failed to compute graph, compute status: -1
+0.15.891.691 W decode: removing memory module entries for seq_id = 0, pos = [2135, +inf)
+0.15.891.705 E srv    send_error: task id = 0, error: Compute error.";
+        // tools/server/server-common.cpp, format_error_response.
+        let body = r#"{"error":{"code":500,"message":"Compute error.","type":"server_error"}}"#;
+        let text = request_failure(500, body, tail);
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("HTTP 500: Compute error."), "{first}");
+        assert!(first.contains("Insufficient Memory"), "{first}");
+        assert!(!first.contains("removing memory module"), "{first}");
+        assert!(text.ends_with(tail));
+        // No JSON and no matching log line: the status and the body alone.
+        let first = request_failure(503, "Loading model", "0.1 I srv ready");
+        assert_eq!(
+            first.lines().next(),
+            Some("test generation failed: HTTP 503: Loading model")
+        );
     }
 
     #[test]

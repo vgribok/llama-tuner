@@ -505,7 +505,6 @@ fn print_raw(model: &llama_tuner::gguf::reader::GgufModel) {
 // The pipeline
 // ---------------------------------------------------------------------------
 
-/// Models offered in the menu (Requirements §4).
 /// State shared by the steps of one run.
 struct Session {
     hw: HardwareProfile,

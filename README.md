@@ -52,7 +52,7 @@ llama-tuner
 
 `llama-tuner` on its own is the same as `llama-tuner tune`. With no arguments it asks:
 
-- which model: a list of popular models, any Hugging Face repository (`org/name`), or a local `.gguf` file;
+- which model: a list of popular models, each marked with whether it fits this machine and about how fast it would run; models you downloaded earlier; any Hugging Face repository (`org/name`); or a local `.gguf` file;
 - quality versus speed;
 - what the server is for;
 - how much context (by default, as much as fits without slowing the model);
@@ -78,7 +78,7 @@ Run `llama-tuner` again whenever you change model, context or hardware; it rewri
 | Step | What it does | Time |
 |---|---|---|
 | Hardware | Reads CPU cores, RAM and each GPU's memory, including what your desktop already uses. | instant |
-| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. When you choose the model from the menu, steps 1 and 2 come first, so the menu can show which models fit this machine and about how fast each would run, and start on one that runs well here. | seconds |
+| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. | seconds |
 | 1. llama.cpp | Downloads the official release for your hardware into `~/.llama-tuner/bin/<build>/` and checks its SHA-256. | once per llama.cpp build |
 | 2. Benchmark | Downloads a 1.5 GB probe model (IBM Granite 3.3 2B) and tries thread counts, flash attention and cache types. It then measures how fast each GPU and the CPU read memory over sustained generation, which decides generation speed. | about 4 minutes, once per llama.cpp build and machine |
 | 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. If even the best case is under half the speed the workload aims for (15 tok/s for chat, 30 for coding), it says so before anything is downloaded, says what size of model would reach it, and offers to choose another model. | instant |
@@ -86,6 +86,8 @@ Run `llama-tuner` again whenever you change model, context or hardware; it rewri
 | 4. Check | Asks llama.cpp for its own memory estimate of the plan, without loading the model. | seconds |
 | 5. Measure | Starts `llama-server` on 127.0.0.1 with the real model several times, each with one setting changed: cache format, prompt batch size, CPU threads (when part of the model runs on the CPU), how many tokens MTP drafts, and llama.cpp's own placement (when part of the model is in system RAM). Each run reads a code prompt sized for about 2.5 seconds and generates for about 5 (a few thousand and a few hundred tokens on a fast machine). The planned settings run again between every two candidates. Settings that measure faster than the plan are kept. If the planned settings run under half the workload's speed, no other settings are tried, because none of them changes speed that much. | 5 to 15 minutes; about 2 on a machine too slow to tune |
 | Launcher | Writes `start-llama-server.sh` or `.ps1` and prints settings for coding assistants. | instant |
+
+When you choose the model from the menu, steps 1 and 2 come first. The menu can then show which models fit this machine and about how fast each would run, and it starts on one that runs well here.
 
 The plan picks the quantization, because measuring that would mean downloading every file. Everything that can be tried on the downloaded file is measured instead.
 
@@ -101,10 +103,10 @@ The plan picks the quantization, because measuring that would mean downloading e
 This is a real run on a MacBook Pro with an M2 Max (96 GB), on mains power, with the benchmark already done and the model already downloaded. Paths are shortened. The planned settings stayed: no setting tried was faster by more than the noise.
 
 ```text
-$ llama-tuner unsloth/Qwen4-35B-A3B-GGUF --yes --out /tmp/lt-run6
+$ llama-tuner unsloth/Qwen4-35B-A3B-GGUF --yes --out /tmp/lt-run8
 Platform : macos / aarch64
 CPU      : Apple M2 Max (12 physical cores, 8 performance, 12 logical)
-RAM      : 96.0 GiB total, 70.6 GiB available
+RAM      : 96.0 GiB total, 71.0 GiB available
 Backend  : Metal
 GPU 0    : Apple M2 Max [Apple], 72.0 GiB GPU-addressable (unified), 38 cores, ~400 GB/s, drives a display
 Reading the headers of 22 quant(s) of unsloth/Qwen4-35B-A3B-GGUF (no model download yet)…
@@ -129,32 +131,32 @@ Plan: UD-Q6_K_XL (6.69 bits per weight, Max Quality tier, 48.6 GiB file)
   Note: Sampling: the publisher's recommended settings from the file (temp 1, top-k 20, top-p 0.95), which llama.cpp applies unless your client sends its own.
 
 Step 4: check
-  llama.cpp estimate MTL0   34.4 GiB (weights 27641 MiB, cache 6652 MiB, compute 937 MiB)
+  llama.cpp estimate MTL0   35.9 GiB (weights 27641 MiB, cache 6652 MiB, compute 937 MiB, MTP draft context about 1513 MiB)
   llama.cpp estimate Host   20.9 GiB (weights 21267 MiB, cache 0 MiB, compute 175 MiB)
   The plan fits llama.cpp's estimate.
 
 Step 5: measure settings with the real model
   Each run starts llama-server on 127.0.0.1, reads a code prompt and generates text; this takes a few minutes.
-  planned settings                   prefill    774 tok/s   generation   54.6 tok/s   drafts accepted 74%
-  q8_0 cache                         prefill    745 tok/s   generation   56.8 tok/s   drafts accepted 74%   +1% (needs over +6%)
-  planned settings, again            prefill    777 tok/s   generation   55.3 tok/s   drafts accepted 74%
-  micro-batch 1024                   prefill    835 tok/s   generation   54.0 tok/s   drafts accepted 74%   +1% (needs over +6%)
-  planned settings, again            prefill    774 tok/s   generation   54.7 tok/s   drafts accepted 74%
-  micro-batch 2048                   prefill    852 tok/s   generation   55.1 tok/s   drafts accepted 74%   +3% (needs over +7%)
-  planned settings, again            prefill    768 tok/s   generation   56.5 tok/s   drafts accepted 74%
-  MTP drafts 1 token                 prefill    781 tok/s   generation   57.2 tok/s   drafts accepted 97%   +0% (needs over +7%)
-  planned settings, again            prefill    778 tok/s   generation   57.7 tok/s   drafts accepted 74%
-  MTP drafts 3 tokens                prefill    777 tok/s   generation   52.1 tok/s   drafts accepted 56%   -7% (needs over +6%)
-  planned settings, again            prefill    776 tok/s   generation   58.4 tok/s   drafts accepted 74%
-  no MTP drafting                    prefill    855 tok/s   generation   46.5 tok/s   -11% (needs over +6%)
-  planned settings, again            prefill    778 tok/s   generation   58.1 tok/s   drafts accepted 74%
-  Measured with this model here: prefill 776 tok/s and generation 58.4 tok/s with MTP drafting, with a 2139-token prompt, in the fastest of its runs (the one least slowed by other work). The plan's 31.6 tok/s is for sustained generation before drafting; each run here lasts seconds, and many machines are faster at first, before power or heat limits apply.
+  planned settings                   prefill    606 tok/s   generation   58.2 tok/s   drafts accepted 75%
+  q8_0 cache                         prefill    605 tok/s   generation   56.5 tok/s   drafts accepted 75%   -1% (needs over +7%)
+  planned settings, again            prefill    588 tok/s   generation   56.5 tok/s   drafts accepted 75%
+  micro-batch 1024                   prefill    655 tok/s   generation   55.1 tok/s   drafts accepted 75%   +2% (needs over +8%)
+  planned settings, again            prefill    610 tok/s   generation   54.5 tok/s   drafts accepted 75%
+  micro-batch 2048                   prefill    639 tok/s   generation   55.7 tok/s   drafts accepted 75%   -2% (needs over +11%)
+  planned settings, again            prefill    660 tok/s   generation   60.9 tok/s   drafts accepted 75%
+  MTP drafts 1 token                 prefill    629 tok/s   generation   57.9 tok/s   drafts accepted 97%   -3% (needs over +8%)
+  planned settings, again            prefill    640 tok/s   generation   58.9 tok/s   drafts accepted 75%
+  MTP drafts 3 tokens                prefill    672 tok/s   generation   51.3 tok/s   drafts accepted 55%   -8% (needs over +6%)
+  planned settings, again            prefill    634 tok/s   generation   59.2 tok/s   drafts accepted 75%
+  no MTP drafting                    prefill    734 tok/s   generation   45.2 tok/s   -11% (needs over +6%)
+  planned settings, again            prefill    620 tok/s   generation   59.1 tok/s   drafts accepted 75%
+  Measured with this model here: prefill 660 tok/s and generation 60.9 tok/s with MTP drafting, with a 2139-token prompt, in the fastest of its runs (the one least slowed by other work). The plan's 31.6 tok/s is for sustained generation before drafting; each run here lasts seconds, and many machines are faster at first, before power or heat limits apply.
   No setting tried was clearly faster than the planned settings, so they stay. A setting is kept only if it beats the planned runs either side of it twice, each time by more than 6% plus their own difference.
-  The planned settings generated 54.6 to 58.4 tok/s over 7 runs in 9 minutes (first 54.6, last 58.1).
-Live run: loaded in 4 s; prefill 776 tok/s (2139 tokens), generation 58.4 tok/s (307 tokens)
-  MTP drafts accepted: 183 of 246
+  The planned settings generated 54.5 to 60.9 tok/s over 7 runs in 9 minutes (first 58.2, last 59.1).
+Live run: loaded in 3 s; prefill 660 tok/s (2139 tokens), generation 60.9 tok/s (314 tokens)
+  MTP drafts accepted: 187 of 251
 
-Wrote /tmp/lt-run6/start-llama-server.sh
+Wrote /tmp/lt-run8/start-llama-server.sh
 
 Command:
   ~/.llama-tuner/bin/b12977/llama-server -m ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a5…/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf -c 262144 -ngl 42 -t 6 -fa on -ctk f16 -ctv f16 --fit off -np 4 --kv-unified -a Qwen4-35B-A3B-UD-Q6_K_XL --host 127.0.0.1 --port 9931 --cors-origins localhost --jinja --spec-type draft-mtp --spec-draft-n-max 2
@@ -262,12 +264,12 @@ An agent can therefore skip thinking for a quick lookup and allow it for a hard 
 - **Memory:** plans come from the files' headers and llama.cpp's placement rules, then llama.cpp's own estimate checks them before anything starts.
 - **Speed:** the predicted generation speed is memory read per token divided by the memory speed the benchmark measured. On the development Mac, twelve files of six models ran from 38% slower to 50% faster than predicted. Most ordinary models were within 0–16%; Q8_0 files ran faster than predicted, and small mixture-of-experts hybrids slower.
 - **Long conversations:** predictions hold early in a conversation. Generation slows as the context fills, because the cache is read too.
-- **Short tests:** many machines run faster for their first few seconds, before power or heat limits apply. So the 128-token test can show a higher speed than you'll see over a long session.
+- **Short tests:** many machines run faster for their first few seconds, before power or heat limits apply. So step 5's runs, a few seconds each, can show a higher speed than you'll see over a long session.
 
 ## Known limitations
 
-- Windows has not been tested on real hardware yet.
-- Multi-GPU speed measurement has not been tested on real hardware yet.
+- AMD and Intel GPUs on Windows (the Vulkan build) have not been tested on real hardware yet.
+- On Windows ARM64, only the x64 build has run so far, under emulation on a Snapdragon laptop. Testing of the native ARM64 build is under way.
 - Prompt-processing speed is measured but not predicted.
 - Models newer than the latest llama.cpp release are reported as such; try `--build newest`.
 - MoE files converted before April 2024 (one tensor per expert) are refused, because current llama.cpp cannot load them.
@@ -296,7 +298,7 @@ GitHub Actions runs the formatting check, clippy and the tests natively on macOS
 
 To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release.
 
-`AGENTS.md` holds the design rules and the reasoning behind them; `Requirements.md` holds the original requirements.
+`Requirements.md` says what the tool must do. `AGENTS.md` holds the design rules and the reasoning and measurements behind them.
 
 ## License
 

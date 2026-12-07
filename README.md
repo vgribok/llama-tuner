@@ -296,7 +296,7 @@ llama-tuner inspect --hf unsloth/Llama-3.1-8B-Instruct-GGUF --json > testdata/mo
 
 GitHub Actions runs the formatting check, clippy and the tests natively on macOS arm64, Windows x64 and Windows ARM64, for every push to `main` and every pull request (`.github/workflows/ci.yml`). Changes to documentation alone are skipped.
 
-To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release.
+To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release. Every build of a version unpacks to the same folder name, so the first line the program prints, and `--version`, names the commit it was built from, such as `llama-tuner 0.1.0 (commit 39edbcc)`. A build made outside GitHub Actions says `local build`.
 
 `Requirements.md` says what the tool must do. `AGENTS.md` holds the design rules and the reasoning and measurements behind them.
 

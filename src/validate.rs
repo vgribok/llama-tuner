@@ -11,7 +11,6 @@
 //!    [`TestServer`] does the starting and timing, for `trial.rs` too.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -431,11 +430,20 @@ fn http_failure(status: u16, body: &str) -> String {
     }
 }
 
+/// A server's log as text, empty if it cannot be read. llama.cpp writes
+/// bytes, not checked text, and one byte that is not UTF-8 must not hide
+/// the rest: `read_to_string` then fails for the whole file, and reading
+/// line by line stops at that line, before the errors at the end. So such
+/// bytes become U+FFFD instead.
+fn read_log(path: &Path) -> String {
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
 fn log_tail(path: &Path, lines: usize) -> String {
-    let Ok(file) = File::open(path) else {
-        return String::new();
-    };
-    let all: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
+    let text = read_log(path);
+    let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
@@ -663,7 +671,7 @@ impl TestServer {
 
         loop {
             if let Some(status) = guard.0.try_wait()? {
-                let text = std::fs::read_to_string(log).unwrap_or_default();
+                let text = read_log(log);
                 return Err(LoadError {
                     status: status.to_string(),
                     tail: log_tail(log, 25),
@@ -713,7 +721,7 @@ impl TestServer {
                 "temperature": 0.0,
             }))
             .send();
-        let log = || std::fs::read_to_string(&self.log).unwrap_or_default();
+        let log = || read_log(&self.log);
         // A server that stops answering mid-request has usually crashed
         // (CUDA aborts on an out-of-memory error), so its log says why.
         let response = match response {
@@ -1070,5 +1078,27 @@ mod tests {
         let mut off = parse_fit_print(estimate);
         add_draft_context(&mut off, &plan, &meta);
         assert!(off.iter().all(|u| u.draft_mib == 0));
+    }
+
+    #[test]
+    fn a_log_with_bytes_that_are_not_utf8_is_still_diagnosed() {
+        // llama.cpp writes bytes, not checked text. One stray byte early in
+        // the log must not hide the out-of-memory lines at its end.
+        let path =
+            std::env::temp_dir().join(format!("llama-tuner-test-log-{}.txt", std::process::id()));
+        let mut bytes =
+            b"0.00.175.516 I srv    load_model: loading model 'C:\\Models\\caf\xe9.gguf'\n"
+                .to_vec();
+        bytes.extend_from_slice(QWEN4_DESKTOP_LOG.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let failure = diagnose(&read_log(&path));
+        let tail = log_tail(&path, 25);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            failure.out_of_memory,
+            Some(("CUDA1".to_owned(), 1_970_638_208))
+        );
+        assert!(failure.draft_context);
+        assert!(tail.ends_with("server_run_i: exiting due to model loading error"));
     }
 }

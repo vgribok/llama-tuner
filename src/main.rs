@@ -7,6 +7,7 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -27,9 +28,24 @@ use reqwest::blocking::Client;
 /// wants; the other commands are for inspecting a step. Arguments given
 /// without a command go to `tune` (`args_conflicts_with_subcommands` keeps
 /// them from being mixed with another command's).
+/// This build's version and, for a build made by GitHub Actions, the commit
+/// it was built from. Every build of a version unpacks to the same folder
+/// name, so without the commit a pasted run cannot say which code produced
+/// it. GitHub sets `GITHUB_SHA` for every step of a workflow run: the
+/// pushed commit, or for a run started by hand the last commit on the
+/// chosen branch (GitHub Docs, "Variables reference" and "Events that
+/// trigger workflows"). `option_env!` reads it when this file is compiled.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = env!("CARGO_PKG_VERSION");
+    match option_env!("GITHUB_SHA") {
+        Some(sha) => format!("{version} (commit {})", sha.get(..7).unwrap_or(sha)),
+        None => format!("{version} (local build)"),
+    }
+});
+
 #[derive(Parser)]
 #[command(
-    version,
+    version = VERSION.as_str(),
     about = "Auto-configure and launch llama.cpp for this machine. With no command, runs `tune`.",
     args_conflicts_with_subcommands = true
 )]
@@ -208,6 +224,7 @@ fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&profile)?);
             } else {
+                println!("llama-tuner {}", *VERSION);
                 print!("{profile}");
             }
         }
@@ -248,6 +265,7 @@ fn main() -> Result<()> {
         Command::Bootstrap(build) => {
             let mut session = Session::new(false)?;
             session.bootstrap(&build)?;
+            println!("llama-tuner {}", *VERSION);
             print!("{}", session.hw);
         }
         Command::Bench { build, rerun } => {
@@ -1400,6 +1418,7 @@ fn tune(
     runs: Runs,
 ) -> Result<()> {
     let mut session = Session::new(yes)?;
+    println!("llama-tuner {}", *VERSION);
     print!("{}", session.hw);
 
     let mut source = model.as_deref().map(parse_source).transpose()?;

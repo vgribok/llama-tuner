@@ -4,7 +4,7 @@ llama-tuner sets up [llama.cpp](https://github.com/ggml-org/llama.cpp) for the m
 
 You don't need to know what Q4_K_M, `-ngl` or `--tensor-split` mean. Every decision is printed with the reason for it, and every choice can be overridden.
 
-> **Status: alpha.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 build has run end to end on a desktop with two NVIDIA GPUs; AMD and Intel GPUs are untested. Testing of the Windows ARM64 build on a Snapdragon laptop is under way. Prebuilt binaries come with each GitHub release; until the first one, build from source. Commands, options and output may still change.
+> **Status: Beta.** The full pipeline runs end to end on macOS with Apple Silicon. The Windows x64 build runs end to end on a desktop with two NVIDIA GPUs; AMD and Intel GPUs are untested. The Windows ARM64 build runs end to end on a Snapdragon X Elite laptop, on the CPU only. Prebuilt binaries come with each GitHub release; until the first one, build from source. Commands, options and output may still change.
 
 ## What you need
 
@@ -17,7 +17,7 @@ You don't need to know what Q4_K_M, `-ngl` or `--tensor-split` mean. Every decis
 
 ## Download
 
-Each release on the GitHub Releases page has one archive per platform. Each archive holds the program, this README and the license.
+Each release on the GitHub Releases page has one archive per platform. Each archive holds one folder of the same name, with the program, this README and the license.
 
 | File | For |
 |---|---|
@@ -53,12 +53,12 @@ llama-tuner
 `llama-tuner` on its own is the same as `llama-tuner tune`. With no arguments it asks:
 
 - which model: a list of popular models, each marked with whether it fits this machine and about how fast it would run; models you downloaded earlier; any Hugging Face repository (`org/name`); or a local `.gguf` file;
-- quality versus speed;
-- what the server is for;
+- quality versus speed (only when there is more than one quantization to choose from);
+- what the server is for (Vision is offered only when the repository has an image projector);
 - how much context (by default, as much as fits without slowing the model);
 - how much memory to leave for other apps.
 
-Press Enter to accept a default. To skip the questions entirely, name the model and pass `--yes`:
+Press Enter to accept a default. It also asks before each download. To skip the questions entirely, name the model and pass `--yes`:
 
 ```sh
 llama-tuner unsloth/Llama-3.1-8B-Instruct-GGUF --yes
@@ -71,18 +71,20 @@ The repository contains no launcher script. Each run of llama-tuner generates on
 .\start-llama-server.ps1         # Windows
 ```
 
-Run `llama-tuner` again whenever you change model, context or hardware; it rewrites the script.
+If PowerShell refuses to run scripts, start it with `powershell -ExecutionPolicy Bypass -File .\start-llama-server.ps1`; the end of the run prints this line with the full path.
+
+The comments at the top of the script record the plan: the quantization, the context, and every note the run printed about its choices, including what step 5 measured. Run `llama-tuner` again whenever you change model, context or hardware; it rewrites the script.
 
 ## What happens, and how long it takes
 
 | Step | What it does | Time |
 |---|---|---|
 | Hardware | Reads CPU cores, RAM and each GPU's memory, including what your desktop already uses. | instant |
-| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. | seconds |
-| 1. llama.cpp | Downloads the official release for your hardware into `~/.llama-tuner/bin/<build>/` and checks its SHA-256. | once per llama.cpp build |
+| Model headers | Reads the header of every quantization in the repository over HTTP, a few MB each, so it can compare them all without downloading any. 16- and 32-bit files are left out when the repository has a Q8_0, which is as good at half the size or less. | seconds |
+| 1. llama.cpp | Downloads the official release for your hardware into `~/.llama-tuner/bin/<build>/` and checks its SHA-256. If GitHub can't be reached, it uses the newest build already installed. | once per llama.cpp build |
 | 2. Benchmark | Downloads a 1.5 GB probe model (IBM Granite 3.3 2B) and tries thread counts, flash attention and cache types. It then measures how fast each GPU and the CPU read memory over sustained generation, which decides generation speed. | about 4 minutes, once per llama.cpp build and machine |
-| 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. If even the best case is under half the speed the workload aims for (15 tok/s for chat, 30 for coding), it says so before anything is downloaded, says what size of model would reach it, and offers to choose another model. | instant |
-| Download | Downloads the chosen quantization into the shared Hugging Face cache and checks its SHA-256. | depends on size and connection |
+| 3. Plan | Chooses the quantization and where each layer goes, and predicts the generation speed. If even the best case is under half the speed the workload aims for (15 tok/s for chat, 30 for coding), it says so before anything is downloaded, says what size of model would reach it, and offers to choose another model. With `--yes` it carries on; a run that can't ask stops there. | instant |
+| Download | Asks first, then downloads the chosen quantization (and, for Vision, the image projector) into the shared Hugging Face cache and checks its SHA-256. It stops if the disk doesn't have the file's size plus 2 GiB free. | depends on size and connection |
 | 4. Check | Asks llama.cpp for its own memory estimate of the plan, without loading the model. | seconds |
 | 5. Measure | Starts `llama-server` on 127.0.0.1 with the real model several times, each with one setting changed: cache format, prompt batch size, CPU threads (when part of the model runs on the CPU), how many tokens MTP drafts, and llama.cpp's own placement (when part of the model is in system RAM). Each run reads a code prompt sized for about 2.5 seconds and generates for about 5 (a few thousand and a few hundred tokens on a fast machine). The planned settings run again between every two candidates. Settings that measure faster than the plan are kept. If the planned settings run under half the workload's speed, no other settings are tried, because none of them changes speed that much. | 5 to 15 minutes; about 2 on a machine too slow to tune |
 | Launcher | Writes `start-llama-server.sh` or `.ps1` and prints settings for coding assistants. | instant |
@@ -91,16 +93,18 @@ When you choose the model from the menu, steps 1 and 2 come first. The menu can 
 
 The plan picks the quantization, because measuring that would mean downloading every file. Everything that can be tried on the downloaded file is measured instead.
 
-- **Noise and drift:** a machine's speed drifts as it runs, often downward as power or heat limits set in, and other work (a build, indexing, another model) slows it for a while. So each run answers three requests and keeps the best prefill and the best generation of the three, because other work only ever slows a request down. The planned settings run before and after every candidate, and a comparison counts only if those two runs agree. A setting is kept only if it beats them twice, each time by 6% plus however far the two runs differ. Candidates whose comparisons didn't count get another try a few minutes later. If one still can't be judged, the output says so, and running `tune` again on an idle machine will measure it.
+- **Noise and drift:** a machine's speed drifts as it runs, often downward as power or heat limits set in, and other work (a build, indexing, another model) slows it for a while. So each run answers three requests and keeps the best prefill and the best generation of the three, because other work only ever slows a request down. The planned settings run before and after every candidate, and a comparison counts only if those two runs agree.
+- **Keeping a setting:** a setting is kept only if it beats the planned runs either side of it in two comparisons that count, each time by 6% plus however far those two runs differ. It is dropped as soon as one comparison finds it no faster. Each setting gets at most three comparisons, in rounds through all of them, so a retry comes minutes after the first try. Settings that each won are then tried together, and kept together only if that beats the best of them alone. If a setting still can't be judged, or beat the plan only once, the output says so, and running `tune` again on an idle machine will measure it.
 - **Sleep:** on mains power, `tune` keeps the computer from going to sleep while it works (the display may still turn off). On battery it sleeps as usual. Left idle, the development Mac dropped into a low-power state at a tenth of its speed and once slept through a run. A run the computer slept through anyway, for example because a laptop lid was closed, is discarded.
 - **Memory:** every setting is checked against llama.cpp's memory estimate before it runs.
-- **Fallbacks:** if llama.cpp's estimate shows the plan won't fit, llama-tuner first shortens a context it chose itself, then switches to the placement llama.cpp's own fitter finds. The estimate includes the separate context that MTP drafting needs, which llama.cpp's estimating tool leaves out. If the server still runs out of memory while loading, llama-tuner reads how much the GPU was short, asks the fitter to leave that much more free there, and tries again; if the drafting context still doesn't fit, it turns drafting off rather than stop. If the model loads but its test requests fail, for example because other apps took the memory the plan counted on, the launcher is still written with the planned settings, and the output says why they couldn't be measured.
-- **Windows on ARM:** use the `windows-arm64` download. The x64 one also runs there, under Windows' emulation; it notices and still installs the native ARM64 llama.cpp. Under emulation, the x64 llama.cpp read a 12B model's prompts barely faster than it generated (6 against 4.4 tokens a second), where prefill normally runs several times faster than generation.
+- **Fallbacks:** if llama.cpp's estimate shows the plan won't fit, llama-tuner first shortens a context it chose itself, then switches to the placement llama.cpp's own fitter finds. The estimate includes the separate context that MTP drafting needs, which llama.cpp's estimating tool leaves out.
+- **Recovery:** if the server still runs out of GPU memory, while loading or while answering, llama-tuner reads from its log how much the GPU was short, asks the fitter to leave that much more free there, and tries again (at most twice). If the drafting context still doesn't fit, it turns drafting off rather than stop. If the model loads but its test requests still fail, for example because other apps took the memory the plan counted on, the launcher is written with the planned settings anyway, and the output says why they couldn't be measured. Only a model that doesn't load at all ends the run.
+- **Windows on ARM:** use the `windows-arm64` download. On a Snapdragon X Elite laptop, the native build generated about 9 tokens a second with Gemma 4 12B, about twice as fast as the x64 build on the same laptop. The x64 one also runs there, under Windows' emulation; it notices and still installs the native ARM64 llama.cpp. Under emulation, the x64 llama.cpp read a 12B model's prompts barely faster than it generated (6 against 4.4 tokens a second), where prefill normally runs several times faster than generation. On Windows ARM64 the model always runs on the CPU, never the GPU, with two cores left free for Windows and disk paging.
 - **Skipping:** `--skip-trials` keeps the planned settings and runs the server once, to check that it loads. `--skip-live-check` doesn't start the server at all.
 
 ## Example
 
-This is a real run on a MacBook Pro with an M2 Max (96 GB), on mains power, with the benchmark already done and the model already downloaded. Paths are shortened. The planned settings stayed: no setting tried was faster by more than the noise.
+This is a real run on a MacBook Pro with an M2 Max (96 GB), on mains power, with the benchmark already done and the model already downloaded. Paths are shortened. The planned settings stayed: no setting tried was faster by more than the noise. It was made with a build from before the program began printing its version first, so a current build starts with one more line, such as `llama-tuner 0.1.0 (local build)`.
 
 ```text
 $ llama-tuner unsloth/Qwen4-35B-A3B-GGUF --yes --out /tmp/lt-run8
@@ -194,9 +198,11 @@ and cap it with "reasoning_budget_tokens": N.
 
 **What the server is for (`--workload`).**
 
-- `coding` (the default) is for coding assistants and agents. It enables tool-calling templates, and speculative decoding when the model has a built-in draft layer (MTP). Auto aims for 30 tokens per second.
-- `chat` aims for 15 tokens per second, about reading speed, so Auto can often take a better quantization.
-- `vision` attaches the model's image projector.
+- `coding` (the default) is for coding assistants and agents. It turns on speculative decoding when the model has a built-in draft layer (MTP), which lets the model guess a few tokens ahead and check them in one step. It aims for 30 tokens per second and at least 64K tokens of context.
+- `chat` aims for 15 tokens per second, about reading speed, so Auto can often take a better quantization, and for at least 32K tokens of context.
+- `vision` is `chat` plus the model's image projector, which it downloads alongside the model. It needs a Hugging Face repository that has one; a local file gets no projector.
+
+Every workload uses the model's own chat template (`--jinja`), which llama-server needs for tool calls.
 
 No workload turns thinking on or off for the whole server. Whether a question needs thinking changes from one request to the next, even within a chat, so each request decides (see [Using the server](#using-the-server)). Left alone, the model thinks as its chat template says.
 
@@ -215,19 +221,24 @@ Longer context needs a larger cache. The cache lives next to the layers it belon
 
 For example, Qwen3.8-27B at 256K tokens needs a 16 GiB f16 cache. That's more than an RTX 3090 Ti can hold beside any 4-bit file of the model; at q8_0 the cache is 8.5 GiB.
 
-**Memory to leave free (`--headroom`).** `aggressive`, `balanced` (the default) or `light`. These set how much RAM and display-GPU memory stay free for your other apps. `--display-reserve <GiB>` sets the display GPU's share directly.
+**Memory to leave free (`--headroom`).** `aggressive`, `balanced` (the default) or `light`. These set how much RAM and display-GPU memory stay free for your other apps.
 
-**A specific file (`--quant`).** For example `--quant Q6_K` skips the choice and uses that quantization.
+- **System RAM:** 8, 24 or 32 GiB, but at most an eighth, a quarter or half of the machine's RAM, and never less than 4 GiB. So a 32 GiB laptop on `balanced` keeps 8 GiB free, not 24.
+- **A GPU that drives a display:** at least 1 GiB, 4 GiB or half its memory, and more if the desktop already uses more (what it uses now plus 1–2 GiB to grow). `--display-reserve <GiB>` replaces the first figure.
+- **Other GPUs** keep what they use now plus 1 GiB.
+- **Apple Silicon** shares one pool of memory between the CPU and GPU, so only the RAM figure applies, and the GPU's part stays 1 GiB below the share macOS lets the GPU use.
+
+**A specific file (`--quant`).** For example `--quant Q6_K` skips the choice and uses that quantization. This is also how to choose a 16-bit file in a repository that has a Q8_0.
 
 ## Other commands
 
 | Command | What it does |
 |---|---|
 | `llama-tuner detect` | Prints the hardware it found (`--json` for machine-readable output). |
-| `llama-tuner inspect --hf org/name` | Lists a repository's quantizations and reads one header: layout, experts, bits per weight, bytes read per token, cache size. Also works on a local `.gguf` file. `--json` prints what the planner reads. |
-| `llama-tuner plan org/name` | Prints the plan without downloading the model. |
+| `llama-tuner inspect --hf org/name` | Lists a repository's quantizations and reads one header (Q4_K_M by default; `--quant` picks another): layout, experts, bits per weight, bytes read per token, cache size, and the sampling settings the file recommends. Also works on a local `.gguf` file. `--raw` adds every metadata key and a tensor summary; `--json` prints what the planner reads. |
+| `llama-tuner plan org/name` | Prints the plan without downloading anything. It asks the same questions as `tune`, or takes the same options (`--priority`, `--context` and so on), and uses the installed llama.cpp and saved benchmark results; without them it checks only what fits, and predicts no speed. |
 | `llama-tuner bench` | Runs the benchmark on its own (`--rerun` to measure again). |
-| `llama-tuner bootstrap` | Installs llama.cpp and lists its devices. |
+| `llama-tuner bootstrap` | Installs llama.cpp and prints the hardware, with the GPUs in llama.cpp's order. |
 
 `--build <tag>` on `tune`, `bench` and `bootstrap` pins a llama.cpp build (for example `--build b12977`), or `--build newest` takes the latest build. Without it, llama-tuner uses the build behind the latest stable release.
 
@@ -269,12 +280,12 @@ An agent can therefore skip thinking for a quick lookup and allow it for a hard 
 ## Known limitations
 
 - AMD and Intel GPUs on Windows (the Vulkan build) have not been tested on real hardware yet.
-- On Windows ARM64, only the x64 build has run so far, under emulation on a Snapdragon laptop. Testing of the native ARM64 build is under way.
+- On Windows ARM64, models run on the CPU only, so they are slow: about 9 tokens a second with Gemma 4 12B on a Snapdragon X Elite laptop, under the 15 that chat aims for.
 - Prompt-processing speed is measured but not predicted.
 - Models newer than the latest llama.cpp release are reported as such; try `--build newest`.
 - MoE files converted before April 2024 (one tensor per expert) are refused, because current llama.cpp cannot load them.
 - Looped models, which run some blocks several times per token (for example Inkling-2-Mini), are refused for now. llama.cpp gives each pass its own cache and layer slot, and the planner does not model that yet.
-- Predicted speed gains between two quantizations are accurate for dense models, but too optimistic for small mixture-of-experts hybrids, where costs that don't grow with model size dominate.
+- The predicted speed gain of a lighter quantization over a heavier one is always somewhat too high. Measured for Q4_K_M against Q6_K on the development Mac, it was 3% too high for ordinary dense models, 11% for a dense recurrent hybrid (Qwen3.8-27B) and 18% for a small mixture-of-experts hybrid (granite-4.0-h-tiny), where costs that don't grow with the bytes read take much of the time. In the worst case, Auto can give up quality for a gain you wouldn't notice.
 - The quantization is chosen by arithmetic from the benchmark of a small stand-in model, because measuring it would mean downloading every (potentially huge) model file. The other settings are measured on the real model, one change at a time; settings that only pay off together are not tried.
 
 ## Development
@@ -282,21 +293,24 @@ An agent can therefore skip thinking for a quick lookup and allow it for a hard 
 ```sh
 cargo fmt
 cargo clippy --all-targets
+rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc   # once, for the two checks below
 cargo clippy --all-targets --target x86_64-pc-windows-msvc
 cargo clippy --all-targets --target aarch64-pc-windows-msvc
 cargo test
 cargo test -- --ignored   # with LLAMA_TUNER_TEST_GGUF / LLAMA_TUNER_TEST_QWEN4 pointing at local files
 ```
 
-The tests check the planner against the headers of several real models in `testdata/models/`. They cover dense models, mixture-of-experts models, sliding-window attention, recurrent hybrids and DeepSeek-style compressed attention. Each file names the repository and commit it came from; regenerate one with the command below. Add `--revision <commit>` with the commit the file records to read the same files again, so that only what the code reads changes.
+The tests check the planner against the headers of 14 real models in `testdata/models/`. They cover dense models, mixture-of-experts models, sliding-window attention, recurrent hybrids and DeepSeek-style compressed attention. Each file names the repository and commit it came from; regenerate one with the command below. Add `--revision <commit>` with the commit the file records to read the same files again, so that only what the code reads changes. `testdata/measured/` holds speeds measured on real hardware, which the tests compare predictions with.
 
 ```sh
 llama-tuner inspect --hf unsloth/Llama-3.1-8B-Instruct-GGUF --json > testdata/models/llama-3.1-8b.json
 ```
 
-GitHub Actions runs the formatting check, clippy and the tests natively on macOS arm64, Windows x64 and Windows ARM64, for every push to `main` and every pull request (`.github/workflows/ci.yml`). Changes to documentation alone are skipped.
+GitHub Actions runs clippy (with warnings as errors) and the tests natively on macOS arm64, Windows x64 and Windows ARM64, and the formatting check on macOS, for every push to `main` and every pull request (`.github/workflows/ci.yml`). Changes to documentation alone are skipped.
 
-To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release. Every build of a version unpacks to the same folder name, so the first line the program prints, and `--version`, names the commit it was built from, such as `llama-tuner 0.1.0 (commit 39edbcc)`. A build made outside GitHub Actions says `local build`.
+To release, set the version in `Cargo.toml` and push a matching tag, such as `v0.2.0`. The release workflow (`.github/workflows/release.yml`) then runs the same checks and builds the three archives. It also confirms that each Windows binary needs no Visual C++ runtime DLL, then creates a draft release with the archives and `SHA256SUMS`. Versions 0.x, and versions with a suffix such as `1.0.0-rc.1`, are marked as pre-releases. Nothing is public until you publish the draft. Running the release workflow by hand ("Run workflow" on its Actions page) builds the archives as downloads of that run, and creates no release.
+
+Every build of a version unpacks to the same folder name, so `--version`, and the first line `tune` and `detect` print, name the commit the build came from, such as `llama-tuner 0.1.0 (commit 39edbcc)`. A build made outside GitHub Actions says `local build`.
 
 `Requirements.md` says what the tool must do. `AGENTS.md` holds the design rules and the reasoning and measurements behind them.
 

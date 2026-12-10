@@ -33,11 +33,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 
+use crate::bench;
 use crate::emitter::LaunchSpec;
 use crate::gguf::ModelMetadata;
-use crate::hardware::{Arch, Backend, HardwareProfile, Os};
+use crate::hardware::{Backend, HardwareProfile};
 use crate::solver::{self, FAR_BELOW_FLOOR, KvCacheType, LaunchPlan};
-use crate::validate::{self, TestServer, Timed};
+use crate::validate::{self, Measured, TestServer, Timed};
 
 /// A change must beat the baseline by at least this much, even when the
 /// two baseline runs happen to agree more closely: two runs of one file a
@@ -166,9 +167,8 @@ pub fn variations(plan: &LaunchPlan, hw: &HardwareProfile, meta: &ModelMetadata)
     out.extend([1024, 2048].map(Change::MicroBatch));
     // Threads matter only for the work the CPU does. Windows ARM64 always
     // keeps two cores free for the OS and paging (AGENTS.md).
-    let windows_arm64 = hw.os == Os::Windows && hw.arch == Arch::Aarch64;
     let cpu_works = plan.backend == Backend::Cpu || plan.memory.host_reads_per_token > 0;
-    if cpu_works && !windows_arm64 {
+    if cpu_works && !hw.is_windows_arm64() {
         let p = hw.cpu.performance_cores.max(1);
         let mut counts = vec![p, p.saturating_sub(2).max(1), hw.cpu.physical_cores.max(1)];
         counts.sort_unstable();
@@ -192,37 +192,6 @@ pub fn variations(plan: &LaunchPlan, hw: &HardwareProfile, meta: &ModelMetadata)
         );
     }
     out
-}
-
-/// What one trial measured on the workload request.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Measured {
-    pub load_seconds: f64,
-    pub timed: Timed,
-}
-
-impl Measured {
-    /// The benchmark's score (AGENTS.md, bench.rs), relative to
-    /// `reference`: generation counts 0.7 and prefill 0.3, each as a ratio,
-    /// because raw prefill speeds are many times generation speeds and
-    /// would decide alone. 1.0 means as fast as the reference.
-    pub fn score_against(&self, reference: &Self) -> f64 {
-        0.7 * self.timed.generated_per_second / reference.timed.generated_per_second
-            + 0.3 * self.timed.prompt_per_second / reference.timed.prompt_per_second
-    }
-
-    /// The mean speeds of two runs, as one reference to score against.
-    fn mean(a: &Self, b: &Self) -> Self {
-        Self {
-            load_seconds: (a.load_seconds + b.load_seconds) / 2.0,
-            timed: Timed {
-                prompt_per_second: (a.timed.prompt_per_second + b.timed.prompt_per_second) / 2.0,
-                generated_per_second: (a.timed.generated_per_second + b.timed.generated_per_second)
-                    / 2.0,
-                ..a.timed.clone()
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,11 +267,11 @@ impl Verdict {
         let score = candidate.score_against(&mean);
         // The score if both plan speeds were in fact as high as the gap
         // allows: the least this comparison can be worth.
-        let least = 0.7 * generation / (1.0 + gen_err) + 0.3 * prefill / (1.0 + pre_err);
+        let least = bench::speed_score(generation / (1.0 + gen_err), prefill / (1.0 + pre_err));
         Self {
             score,
             needed: MIN_GAIN + (score - least),
-            plan_spread: 2.0 * (0.7 * gen_err + 0.3 * pre_err),
+            plan_spread: 2.0 * bench::speed_score(gen_err, pre_err),
         }
     }
 
@@ -991,7 +960,7 @@ fn drift_note(runs: &[Measured], minutes: f64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::emitter::tests_support::plan;
-    use crate::hardware::{CpuInfo, GIB, MemoryInfo};
+    use crate::hardware::{Arch, CpuInfo, GIB, MemoryInfo, Os};
 
     fn hw(os: Os, arch: Arch, backend: Backend) -> HardwareProfile {
         HardwareProfile {

@@ -21,7 +21,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::hardware::{Arch, Backend, HardwareProfile, Os};
+use crate::hardware::{Arch, Backend, HardwareProfile};
 use crate::hf;
 use crate::solver::{BaseFlags, KvCacheType, MeasuredBandwidth};
 
@@ -153,7 +153,7 @@ pub fn parse_runs(json: &str) -> Result<Vec<BenchRun>> {
 /// `-ngl` for the sweep: everything on the GPU, or nothing.
 fn sweep_gpu_layers(hw: &HardwareProfile) -> &'static str {
     // AGENTS.md: no GPU offload on Windows ARM64.
-    if hw.backend == Backend::Cpu || (hw.os == Os::Windows && hw.arch == Arch::Aarch64) {
+    if hw.backend == Backend::Cpu || hw.is_windows_arm64() {
         "0"
     } else {
         "99"
@@ -249,11 +249,7 @@ pub fn bandwidth_args(
 ) -> Vec<String> {
     let mut args = generation_args(probe, chosen, repetitions, GEN_TOKENS);
     args.extend(["--delay".to_owned(), COOL_OFF_SECONDS.to_string()]);
-    let ids: Vec<&str> = hw
-        .gpus
-        .iter()
-        .filter_map(|g| g.backend_device.as_deref())
-        .collect();
+    let ids = gpu_devices(hw);
     let devices = ids.join(",");
     let placement: &[&str] = match on {
         Processor::Gpu if ids.len() >= 2 => &["-ngl", "99", "-dev", &devices],
@@ -341,8 +337,18 @@ pub struct Scored {
     pub pp_ts: f64,
     /// Generation speed, tokens per second.
     pub tg_ts: f64,
-    /// 0.7 × tg/best tg + 0.3 × pp/best pp; 1.0 means best at both.
+    /// [`speed_score`] of tg/best tg and pp/best pp; 1.0 means best at both.
     pub score: f64,
+}
+
+/// The score of a run: generation counts 0.7 and prefill 0.3, each given
+/// as a ratio to a reference, so 1.0 means as fast as the reference at
+/// both. Raw prefill speeds are 10–30× generation speeds and would decide
+/// alone. The sweep ranks its configurations with it and the trials rank
+/// settings with it (AGENTS.md), so both call this one function. It is a
+/// weighted sum, so it also weighs two measures' errors.
+pub fn speed_score(generation: f64, prefill: f64) -> f64 {
+    0.7 * generation + 0.3 * prefill
 }
 
 fn kv_type(name: &str) -> Option<KvCacheType> {
@@ -396,7 +402,7 @@ pub fn score(runs: &[BenchRun]) -> Vec<Scored> {
             config,
             pp_ts,
             tg_ts,
-            score: 0.7 * tg_ts / best_tg + 0.3 * pp_ts / best_pp,
+            score: speed_score(tg_ts / best_tg, pp_ts / best_pp),
         })
         .collect();
     scored.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -449,14 +455,20 @@ fn achieved_gbps(run: &BenchRun) -> u32 {
     (run.settled_ts() * run.model_size as f64 / 1e9).round() as u32
 }
 
+/// The GPUs' llama.cpp device names, in llama.cpp's order. The bandwidth
+/// tests run on these, and [`measured_bandwidth`] credits their results to
+/// them, so both must read the same list.
+fn gpu_devices(hw: &HardwareProfile) -> Vec<&str> {
+    hw.gpus
+        .iter()
+        .filter_map(|g| g.backend_device.as_deref())
+        .collect()
+}
+
 /// What the bandwidth tests measured. A GPU run on `auto` devices ran on the
 /// only GPU; a `-dev` run names its device. Timing runs are ignored.
 pub fn measured_bandwidth(hw: &HardwareProfile, runs: &[BenchRun]) -> MeasuredBandwidth {
-    let ids: Vec<&str> = hw
-        .gpus
-        .iter()
-        .filter_map(|g| g.backend_device.as_deref())
-        .collect();
+    let ids = gpu_devices(hw);
     let generation = runs
         .iter()
         .filter(|r| r.n_gen == GEN_TOKENS && r.n_prompt == 0);
@@ -614,6 +626,7 @@ pub fn apply_bandwidth(hw: &mut HardwareProfile, measured: &[(String, u32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::Os;
 
     /// Output shape of llama-bench (b12977) `-o json`, trimmed to the fields
     /// we read plus a few we ignore.

@@ -357,17 +357,6 @@ impl Drop for ServerGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveResult {
-    pub load_seconds: f64,
-    pub prompt_tokens: u64,
-    pub prompt_per_second: f64,
-    pub generated_tokens: u64,
-    pub generated_per_second: f64,
-    /// MTP drafts proposed and accepted, if speculative decoding ran.
-    pub draft: Option<(u64, u64)>,
-}
-
 #[derive(Deserialize)]
 struct Timings {
     prompt_n: u64,
@@ -638,6 +627,38 @@ pub struct Timed {
     pub draft: Option<(u64, u64)>,
 }
 
+/// What one server run measured: how long the model took to load, and its
+/// timed request. Both the live check and each trial produce one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    pub load_seconds: f64,
+    pub timed: Timed,
+}
+
+impl Measured {
+    /// The benchmark's score ([`crate::bench::speed_score`]) relative to
+    /// `reference`. 1.0 means as fast as the reference.
+    pub fn score_against(&self, reference: &Self) -> f64 {
+        crate::bench::speed_score(
+            self.timed.generated_per_second / reference.timed.generated_per_second,
+            self.timed.prompt_per_second / reference.timed.prompt_per_second,
+        )
+    }
+
+    /// The mean speeds of two runs, as one reference to score against.
+    pub(crate) fn mean(a: &Self, b: &Self) -> Self {
+        Self {
+            load_seconds: (a.load_seconds + b.load_seconds) / 2.0,
+            timed: Timed {
+                prompt_per_second: (a.timed.prompt_per_second + b.timed.prompt_per_second) / 2.0,
+                generated_per_second: (a.timed.generated_per_second + b.timed.generated_per_second)
+                    / 2.0,
+                ..a.timed.clone()
+            },
+        }
+    }
+}
+
 impl TestServer {
     pub fn start(spec: &LaunchSpec, log: &Path, load_timeout: Duration) -> Result<Self> {
         let port = free_port()?;
@@ -771,18 +792,14 @@ impl TestServer {
 
 /// Starts the server exactly as the launcher would (on a free port), waits
 /// for the model to load, and times a 128-token generation.
-pub fn live_check(spec: &LaunchSpec, log: &Path, load_timeout: Duration) -> Result<LiveResult> {
+pub fn live_check(spec: &LaunchSpec, log: &Path, load_timeout: Duration) -> Result<Measured> {
     let server = TestServer::start(spec, log, load_timeout)?;
-    let t = server.complete(&short_prompt(), 128)?;
+    let timed = server.complete(&short_prompt(), 128)?;
     let load_seconds = server.load_seconds;
     server.stop();
-    Ok(LiveResult {
+    Ok(Measured {
         load_seconds,
-        prompt_tokens: t.prompt_tokens,
-        prompt_per_second: t.prompt_per_second,
-        generated_tokens: t.generated_tokens,
-        generated_per_second: t.generated_per_second,
-        draft: t.draft,
+        timed,
     })
 }
 

@@ -218,6 +218,28 @@ impl Quant {
     }
 }
 
+/// The quants of a repository worth planning. `only` (from `--quant`)
+/// picks one by label, ignoring case, whatever it is. Otherwise all of
+/// them, except 16- and 32-bit files when the repository has a Q8_0: those
+/// are no better than Q8_0 and twice its size or more.
+pub fn plannable_quants(quants: &[Quant], only: Option<&str>) -> Vec<Quant> {
+    let has_q8 = quants.iter().any(|q| q.label.eq_ignore_ascii_case("Q8_0"));
+    let full_precision = |q: &Quant| {
+        matches!(
+            q.label.to_ascii_uppercase().as_str(),
+            "F16" | "BF16" | "F32"
+        )
+    };
+    quants
+        .iter()
+        .filter(|q| match only {
+            Some(label) => q.label.eq_ignore_ascii_case(label),
+            None => !(has_q8 && full_precision(q)),
+        })
+        .cloned()
+        .collect()
+}
+
 /// The GGUF files of a repository, sorted into their roles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoGgufs {
@@ -653,6 +675,30 @@ mod tests {
             pick_mtp(&ggufs.mtp).unwrap().path,
             "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
         );
+    }
+
+    #[test]
+    fn full_precision_files_are_left_out_when_there_is_a_q8_0() {
+        let quant = |label: &str| Quant {
+            label: label.to_owned(),
+            shards: vec![file(&format!("m-{label}.gguf"), 1)],
+        };
+        let labels =
+            |quants: Vec<Quant>| -> Vec<String> { quants.into_iter().map(|q| q.label).collect() };
+        let with_q8 = [
+            quant("Q4_K_M"),
+            quant("Q8_0"),
+            quant("BF16"),
+            quant("F16"),
+            quant("F32"),
+        ];
+        assert_eq!(labels(plannable_quants(&with_q8, None)), ["Q4_K_M", "Q8_0"]);
+        // Without a Q8_0, a 16-bit file is the best there is.
+        let without = [quant("Q4_K_M"), quant("BF16")];
+        assert_eq!(labels(plannable_quants(&without, None)), ["Q4_K_M", "BF16"]);
+        // `--quant` picks any one, a 16-bit file too, ignoring case.
+        assert_eq!(labels(plannable_quants(&with_q8, Some("f16"))), ["F16"]);
+        assert!(plannable_quants(&with_q8, Some("Q5_K_M")).is_empty());
     }
 
     #[test]

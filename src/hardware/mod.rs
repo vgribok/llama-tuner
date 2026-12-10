@@ -272,6 +272,16 @@ pub struct HardwareProfile {
     pub notes: Vec<String>,
 }
 
+impl HardwareProfile {
+    /// Whether this is a Windows ARM64 PC, where llama.cpp never offloads to
+    /// the GPU and always leaves two cores free for the OS and paging
+    /// (AGENTS.md). `arch` is the machine's, not this program's: the x64
+    /// build under emulation reports ARM64 too (`windows::probe`).
+    pub fn is_windows_arm64(&self) -> bool {
+        self.os == Os::Windows && self.arch == Arch::Aarch64
+    }
+}
+
 /// RAM available now, as the OS reports it; `None` if it cannot be read.
 /// Other apps take and give back memory while the tuner runs, so a failure
 /// late in a run is better explained with a fresh reading than the probe's.

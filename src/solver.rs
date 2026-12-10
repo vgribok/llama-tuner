@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::gguf::{BlockMemory, ModelMetadata, WeightBreakdown};
-use crate::hardware::{Arch, Backend, GIB, HardwareProfile, MIB, Os, fmt_gib};
+use crate::hardware::{Backend, GIB, HardwareProfile, MIB, fmt_gib};
 
 // ---------------------------------------------------------------------------
 // Constants: each one mirrors a llama.cpp default or is a stated safety choice
@@ -409,6 +409,18 @@ pub struct ModelCandidate {
     pub name: String,
     pub metadata: ModelMetadata,
     pub variants: Vec<QuantVariant>,
+}
+
+/// The block layout most of a repository's quants share; `None` for none.
+/// The planner uses one layout for every quant of a repository (AGENTS.md,
+/// "One layout per repository"). Uploads sometimes strip a part from a few
+/// files (unsloth's smallest Qwen3.8-27B quants have no MTP draft block),
+/// so the layout most files have is the model's.
+pub fn shared_layout<'a>(layouts: &[&'a ModelMetadata]) -> Option<&'a ModelMetadata> {
+    layouts
+        .iter()
+        .copied()
+        .max_by_key(|&meta| layouts.iter().filter(|&&other| other == meta).count())
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,7 +1352,7 @@ pub fn solve(
     let meta = &model.metadata;
     validate(meta, &model.variants)?;
 
-    let windows_arm64 = hw.os == Os::Windows && hw.arch == Arch::Aarch64;
+    let windows_arm64 = hw.is_windows_arm64();
     // Safeguard: never offload to the GPU on Windows ARM64, even if a caller
     // hands us a profile with a GPU backend.
     let backend = if windows_arm64 {
@@ -1672,7 +1684,7 @@ pub struct Sketch {
 
 pub fn sketch(hw: &HardwareProfile, base: &BaseFlags, weights_b: f64, read_b: f64) -> Sketch {
     // Windows ARM64 never offloads (AGENTS.md), so its GPU holds nothing.
-    let backend = if hw.os == Os::Windows && hw.arch == Arch::Aarch64 {
+    let backend = if hw.is_windows_arm64() {
         Backend::Cpu
     } else {
         hw.backend
@@ -2038,7 +2050,7 @@ fn validate(meta: &ModelMetadata, variants: &[QuantVariant]) -> Result<(), Solve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::{CpuInfo, GpuInfo, GpuVendor, MemoryInfo, select_backend};
+    use crate::hardware::{Arch, CpuInfo, GpuInfo, GpuVendor, MemoryInfo, Os, select_backend};
 
     // ---- hardware fixtures -------------------------------------------------
 
@@ -3383,6 +3395,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SolverError::InvalidModel(_)), "{err}");
+    }
+
+    #[test]
+    fn a_repository_is_planned_with_the_layout_most_quants_share() {
+        let common = model("qwen3.8-27b").metadata.clone();
+        let mut stripped = common.clone();
+        stripped.mtp_block_count = 0;
+        // Wherever the odd file comes in the listing.
+        for layouts in [
+            [&stripped, &common, &common],
+            [&common, &stripped, &common],
+            [&common, &common, &stripped],
+        ] {
+            assert_eq!(shared_layout(&layouts), Some(&common));
+        }
+        assert_eq!(shared_layout(&[]), None);
+    }
+
+    #[test]
+    fn mtp_drafts_only_with_quants_that_carry_the_draft_blocks() {
+        // A file without the MTP blocks its header declares is refused, so
+        // it can never be planned with drafting on.
+        let mut m = model("qwen3.8-27b").clone();
+        m.variants[0].weights.mtp_bytes = 0;
+        let label = m.variants[0].label.clone();
+        let mtp_on = Preferences {
+            mtp: true,
+            ..Preferences::default()
+        };
+        let err = solve(
+            &profile_a(),
+            &only(&m, &label),
+            &mtp_on,
+            &BaseFlags::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SolverError::InvalidModel(_)), "{err}");
+
+        // Every plan that drafts uses a quant that has the blocks.
+        let mut drafting = 0;
+        for (name, m) in all_models() {
+            for (scenario, hw, prefs, base) in scenarios() {
+                let prefs = Preferences { mtp: true, ..prefs };
+                if let Ok(plan) = solve(&hw, m, &prefs, &base)
+                    && plan.mtp
+                {
+                    drafting += 1;
+                    let v = variant(m, &plan.quant);
+                    assert!(v.weights.mtp_bytes > 0, "{name} on {scenario}: {}", v.label);
+                }
+            }
+        }
+        assert!(drafting > 0, "no fixture planned MTP drafting");
     }
 
     // ---- speed predictions --------------------------------------------------

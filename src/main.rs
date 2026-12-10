@@ -245,9 +245,9 @@ fn main() -> Result<()> {
                 };
                 let client = download::client()?;
                 let target = load_target(&client, &source, quant.as_deref(), &revision)?;
-                let origin = match &target.hub {
-                    Some((repo, _)) => format!("{}@{}", repo.id, repo.commit),
-                    None => target.candidate.name.clone(),
+                let origin = match &target.origin {
+                    Origin::Hub(repo, _) => format!("{}@{}", repo.id, repo.commit),
+                    Origin::Local(_) => target.candidate.name.clone(),
                 };
                 // One line: fixtures are generated, not edited by hand.
                 println!(
@@ -776,31 +776,41 @@ fn parse_source(text: &str) -> Result<Source> {
     Ok(Source::Hub(text.to_owned()))
 }
 
+/// Where a model's files are. A model is on the Hub or on this machine,
+/// never both and never neither, so an enum holds it: with two `Option`
+/// fields, the code had to handle a combination that cannot happen.
+enum Origin {
+    /// A Hugging Face repository, with its listing for downloads.
+    Hub(hf::Repo, hf::RepoGgufs),
+    /// A file on this machine.
+    Local(PathBuf),
+}
+
 /// A model with every quant the solver may choose from.
 struct Target {
     candidate: ModelCandidate,
-    /// Hugging Face models: the listing, for downloads.
-    hub: Option<(hf::Repo, hf::RepoGgufs)>,
-    /// Local models: the file.
-    local: Option<PathBuf>,
+    origin: Origin,
     /// The publisher's recommended sampling, from the file.
     sampling: Vec<(&'static str, f64)>,
 }
 
 impl Target {
+    /// The repository and its listing, for a model on the Hub.
+    fn hub(&self) -> Option<(&hf::Repo, &hf::RepoGgufs)> {
+        match &self.origin {
+            Origin::Hub(repo, ggufs) => Some((repo, ggufs)),
+            Origin::Local(_) => None,
+        }
+    }
+
     fn quant(&self, label: &str) -> Option<&hf::Quant> {
-        self.hub
-            .as_ref()?
-            .1
-            .quants
-            .iter()
-            .find(|q| q.label == label)
+        self.hub()?.1.quants.iter().find(|q| q.label == label)
     }
 
     /// Name clients use, e.g. `Qwen4-35B-A3B-UD-Q4_K_M`.
     fn alias(&self, quant: &str) -> String {
-        match &self.hub {
-            Some((repo, _)) => {
+        match &self.origin {
+            Origin::Hub(repo, _) => {
                 let name = repo.id.rsplit('/').next().unwrap_or(&repo.id);
                 let name = name
                     .strip_suffix("-GGUF")
@@ -808,7 +818,7 @@ impl Target {
                     .unwrap_or(name);
                 format!("{name}-{quant}")
             }
-            None => self.candidate.name.clone(),
+            Origin::Local(_) => self.candidate.name.clone(),
         }
     }
 }
@@ -864,8 +874,7 @@ fn load_target(
                     metadata,
                     variants: vec![QuantVariant { label, weights }],
                 },
-                hub: None,
-                local: Some(path.clone()),
+                origin: Origin::Local(path.clone()),
                 sampling,
             })
         }
@@ -873,26 +882,7 @@ fn load_target(
             let token = hf::token();
             let repo = hf::fetch_repo(client, id, revision, token.as_deref())?;
             let ggufs = hf::classify(&repo);
-            let has_q8 = ggufs
-                .quants
-                .iter()
-                .any(|q| q.label.eq_ignore_ascii_case("Q8_0"));
-            let quants: Vec<hf::Quant> = ggufs
-                .quants
-                .iter()
-                .filter(|q| match only_quant {
-                    Some(label) => q.label.eq_ignore_ascii_case(label),
-                    // 16- and 32-bit files are no better than Q8_0 and twice the size.
-                    None => {
-                        !(has_q8
-                            && matches!(
-                                q.label.to_ascii_uppercase().as_str(),
-                                "F16" | "BF16" | "F32"
-                            ))
-                    }
-                })
-                .cloned()
-                .collect();
+            let quants = hf::plannable_quants(&ggufs.quants, only_quant);
             if quants.is_empty() {
                 let available: Vec<&str> = ggufs.quants.iter().map(|q| q.label.as_str()).collect();
                 bail!(
@@ -933,15 +923,10 @@ fn load_target(
             for (label, err) in &failed {
                 eprintln!("  skipping {label}: {err:#}");
             }
-            // The planner needs one block layout for all quants. Uploads
-            // sometimes strip a part from a few files (unsloth's smallest
-            // Qwen3.8-27B quants have no MTP draft block), so keep the layout
-            // most quants share and name the others; `--quant` still plans
-            // any one of them on its own.
-            let shared = read
-                .iter()
-                .map(|(_, meta, ..)| meta)
-                .max_by_key(|meta| read.iter().filter(|(_, other, ..)| other == *meta).count())
+            // One block layout for all quants: the others are named below,
+            // and `--quant` still plans any one of them on its own.
+            let layouts: Vec<&ModelMetadata> = read.iter().map(|(_, meta, ..)| meta).collect();
+            let shared = solver::shared_layout(&layouts)
                 .cloned()
                 .with_context(|| format!("could not read any quant of {id}"))?;
             let mut sampling = None;
@@ -964,8 +949,7 @@ fn load_target(
                     metadata,
                     variants,
                 },
-                hub: Some((repo, ggufs)),
-                local: None,
+                origin: Origin::Hub(repo, ggufs),
                 sampling: sampling.unwrap_or_default(),
             })
         }
@@ -981,16 +965,19 @@ fn hf_name_without_shard(name: &str) -> String {
 
 // ---- choices --------------------------------------------------------------
 
+/// Shows a menu starting on `start` and returns the position of the entry
+/// picked. `raw_prompt` reports the position itself, so two entries with
+/// the same text cannot be confused.
+fn pick<T: std::fmt::Display>(question: &str, labels: Vec<T>, start: usize) -> Result<usize> {
+    Ok(inquire::Select::new(question, labels)
+        .with_starting_cursor(start)
+        .raw_prompt()?
+        .index)
+}
+
 fn select<T: Copy>(question: &str, options: &[(&str, T)], default: usize) -> Result<T> {
     let labels: Vec<&str> = options.iter().map(|(label, _)| *label).collect();
-    let picked = inquire::Select::new(question, labels.clone())
-        .with_starting_cursor(default)
-        .prompt()?;
-    let i = labels
-        .iter()
-        .position(|l| *l == picked)
-        .expect("picked from the list");
-    Ok(options[i].1)
+    Ok(options[pick(question, labels, default)?].1)
 }
 
 /// The model menu. With the benchmark's results (`base`), each preset says
@@ -1051,13 +1038,7 @@ fn choose_model(session: &Session, base: Option<&BaseFlags>) -> Result<Source> {
     }
     labels.push("Another Hugging Face repository…".into());
     labels.push("A local GGUF file…".into());
-    let picked = inquire::Select::new("Model:", labels.clone())
-        .with_starting_cursor(start)
-        .prompt()?;
-    let i = labels
-        .iter()
-        .position(|l| *l == picked)
-        .expect("picked from the list");
+    let i = pick("Model:", labels, start)?;
     if let Some(repo) = repos.get(i) {
         return Ok(Source::Hub(repo.clone()));
     }
@@ -1110,10 +1091,7 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
         // fits, whatever its tier.
         None => QualityPriority::Auto,
     };
-    let has_mmproj = target
-        .hub
-        .as_ref()
-        .is_some_and(|(_, g)| !g.mmproj.is_empty());
+    let has_mmproj = target.hub().is_some_and(|(_, g)| !g.mmproj.is_empty());
     let workload = match knobs.workload {
         Some(WorkloadArg::Coding) => Workload::CodingAgents,
         Some(WorkloadArg::Chat) => Workload::FastChat,
@@ -1205,9 +1183,11 @@ fn choose_knobs(session: &Session, knobs: &Knobs, target: &Target) -> Result<Cho
 
 // ---- planning -------------------------------------------------------------
 
-/// Solves, keeping MTP only if the chosen quant carries the draft layer.
-/// With a context goal the solver chooses the context too; without one it
-/// uses `prefs.context_tokens`.
+/// Solves, and notes where sampling comes from. With a context goal the
+/// solver chooses the context too; without one it uses
+/// `prefs.context_tokens`. The solver itself keeps MTP only where the
+/// quants carry the draft blocks: it refuses a quant whose MTP weights
+/// disagree with the header.
 fn solve(
     hw: &HardwareProfile,
     target: &Target,
@@ -1215,23 +1195,10 @@ fn solve(
     base: &BaseFlags,
     goal: Option<ContextGoal>,
 ) -> Result<LaunchPlan> {
-    let run = |prefs: &Preferences| match goal {
+    let mut plan = match goal {
         Some(goal) => solver::solve_auto_context(hw, &target.candidate, prefs, base, goal),
         None => solver::solve(hw, &target.candidate, prefs, base),
-    };
-    let mut plan = run(prefs)?;
-    let has_mtp = target
-        .candidate
-        .variants
-        .iter()
-        .find(|v| v.label == plan.quant)
-        .is_some_and(|v| v.weights.mtp_bytes > 0);
-    if plan.mtp && !has_mtp {
-        plan = run(&Preferences {
-            mtp: false,
-            ..prefs.clone()
-        })?;
-    }
+    }?;
     plan.notes.push(sampling_note(&target.sampling));
     Ok(plan)
 }
@@ -1477,8 +1444,7 @@ fn tune(
         let mut mmproj_cpu = false;
         if choices.workload == Workload::Vision {
             let picked = target
-                .hub
-                .as_ref()
+                .hub()
                 .and_then(|(_, g)| hf::pick_mmproj(&g.mmproj))
                 .cloned();
             match picked {
@@ -1507,57 +1473,7 @@ fn tune(
     // A leading `_` keeps the value alive; a bare `_` would drop it at once.
     let _awake = llama_tuner::awake::KeepAwake::new();
 
-    // Download what is missing.
-    let model_path = match (&target.hub, &target.local) {
-        (_, Some(path)) => path.clone(),
-        (Some((repo, _)), None) => {
-            let quant = target
-                .quant(&plan.quant)
-                .expect("the solver picks from the listing");
-            let mut files: Vec<&hf::RepoFile> = quant.shards.iter().collect();
-            files.extend(mmproj_file.as_ref());
-            let missing: Vec<&hf::RepoFile> = files
-                .iter()
-                .copied()
-                .filter(|f| session.cache.cached(repo, f).is_none())
-                .collect();
-            let bytes: u64 = missing.iter().map(|f| f.size).sum();
-            if bytes > 0 {
-                if let Some(free) = paths::free_disk_bytes(&session.cache.root)
-                    && free < bytes + 2 * GIB
-                {
-                    bail!(
-                        "the download needs {} but only {} is free under {}",
-                        fmt_gib(bytes),
-                        fmt_gib(free),
-                        session.cache.root.display()
-                    );
-                }
-                if !session.confirm(&format!("Download {} ({})?", plan.quant, fmt_gib(bytes)))? {
-                    bail!("stopped before downloading");
-                }
-            }
-            let token = hf::token();
-            let mut first = None;
-            for file in &quant.shards {
-                let path = session
-                    .cache
-                    .download(&session.client, repo, file, token.as_deref())?;
-                first.get_or_insert(path);
-            }
-            first.expect("a quant has at least one shard")
-        }
-        (None, None) => unreachable!("a target is local or on the Hub"),
-    };
-    let mmproj_path = match (&mmproj_file, &target.hub) {
-        (Some(file), Some((repo, _))) => Some(session.cache.download(
-            &session.client,
-            repo,
-            file,
-            hf::token().as_deref(),
-        )?),
-        _ => None,
-    };
+    let (model_path, mmproj_path) = download(&session, &target, &plan.quant, mmproj_file.as_ref())?;
 
     // Check the plan with llama.cpp itself.
     println!("\nStep 4: check");
@@ -1588,7 +1504,7 @@ fn tune(
     let fit_exe = install.binary("llama-fit-params");
     // Step 5, or a single live run. A closure, so that one place below
     // decides what a failure means.
-    let mut measure = || -> Result<Option<validate::LiveResult>> {
+    let mut measure = || -> Result<Option<validate::Measured>> {
         // A request that failed after the model loaded is not a placement
         // problem (a GPU short of memory was already handled by recovery),
         // so llama.cpp's fitter would not help it.
@@ -1618,17 +1534,8 @@ fn tune(
                     for note in &report.summary {
                         println!("  {note}");
                     }
-                    let t = &report.measured.timed;
-                    let live = validate::LiveResult {
-                        load_seconds: report.measured.load_seconds,
-                        prompt_tokens: t.prompt_tokens,
-                        prompt_per_second: t.prompt_per_second,
-                        generated_tokens: t.generated_tokens,
-                        generated_per_second: t.generated_per_second,
-                        draft: t.draft,
-                    };
                     plan = report.plan;
-                    Ok(Some(live))
+                    Ok(Some(report.measured))
                 }
                 Err(err) if refit(&err) => {
                     println!("  {err:#}");
@@ -1669,10 +1576,11 @@ fn tune(
         },
     };
     let spec = parts.spec(&plan);
-    if let Some(r) = &live {
+    if let Some(live) = &live {
+        let r = &live.timed;
         println!(
             "Live run: loaded in {:.0} s; prefill {:.0} tok/s ({} tokens), generation {:.1} tok/s ({} tokens)",
-            r.load_seconds,
+            live.load_seconds,
             r.prompt_per_second,
             r.prompt_tokens,
             r.generated_per_second,
@@ -1793,6 +1701,63 @@ fn keep_slow_model(session: &Session, plan: &LaunchPlan) -> Result<bool> {
         &[("Choose another model", false), (go_on.as_str(), true)],
         0,
     )
+}
+
+/// Downloads what the plan needs that the cache does not hold yet: the
+/// chosen quant's shards and, for Vision, the image projector. Asks first,
+/// and stops if the disk would keep less than 2 GiB free. Returns the
+/// model's path (its first shard, from which llama.cpp loads a split
+/// model) and the projector's. A local model needs nothing.
+fn download(
+    session: &Session,
+    target: &Target,
+    quant: &str,
+    mmproj_file: Option<&hf::RepoFile>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let repo = match &target.origin {
+        Origin::Local(path) => return Ok((path.clone(), None)),
+        Origin::Hub(repo, _) => repo,
+    };
+    let shards = &target
+        .quant(quant)
+        .expect("the solver picks from the listing")
+        .shards;
+    let missing: Vec<&hf::RepoFile> = shards
+        .iter()
+        .chain(mmproj_file)
+        .filter(|f| session.cache.cached(repo, f).is_none())
+        .collect();
+    let bytes: u64 = missing.iter().map(|f| f.size).sum();
+    if bytes > 0 {
+        if let Some(free) = paths::free_disk_bytes(&session.cache.root)
+            && free < bytes + 2 * GIB
+        {
+            bail!(
+                "the download needs {} but only {} is free under {}",
+                fmt_gib(bytes),
+                fmt_gib(free),
+                session.cache.root.display()
+            );
+        }
+        if !session.confirm(&format!("Download {quant} ({})?", fmt_gib(bytes)))? {
+            bail!("stopped before downloading");
+        }
+    }
+    let token = hf::token();
+    let get = |file| {
+        session
+            .cache
+            .download(&session.client, repo, file, token.as_deref())
+    };
+    let mut first = None;
+    for file in shards {
+        first.get_or_insert(get(file)?);
+    }
+    let model = first.expect("a quant has at least one shard");
+    // `transpose` turns an optional result into a result of an option, so
+    // `?` can apply to it.
+    let mmproj = mmproj_file.map(get).transpose()?;
+    Ok((model, mmproj))
 }
 
 /// Runs `attempt` (trials or a live check) with `plan`, changing the plan
